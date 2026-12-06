@@ -1,19 +1,15 @@
 /*
  * Mediathek Downloader – Engine
  * =============================
- * Sucht Filme und Serien in den Mediatheken von ZDF, ARD und 3sat, lädt sie herunter
- * und wandelt sie auf Wunsch nach AV1 um. Bedient wird die Engine über md_core.h – von
- * der Terminal-Version (md_cli.c) und der grafischen Oberfläche (md_gui.c).
+ * Suche, Download und AV1-Umwandlung; Schnittstelle in md_core.h.
  *
- * Quellen und Werkzeuge:
- *   * Suche: API von MediathekViewWeb (Metadaten und direkte MP4-Adressen).
+ *   * Suche: API von MediathekViewWeb (Metadaten und direkte MP4-Adressen), dazu eigene
+ *     Schnittstellen (Netzkino, NRK).
  *   * Download: das Programm curl. "-C -" setzt .part-Dateien fort, "--limit-rate"
- *     begrenzt das Tempo. Pausieren beendet curl – die .part-Datei bleibt, deshalb
- *     überlebt eine Pause auch das Beenden des Programms und einen Neustart des PCs.
- *     Ändert sich das Tempolimit, wird curl mit dem neuen Wert neu gestartet.
- *   * AV1: ffmpeg mit denselben Werten wie der AV1-Converter – GPU per VAAPI
- *     (Qualität 64, 10 Bit; unter Windows NVENC, QSV oder AMF), CPU per SVT-AV1 (RF 35).
- *     Der Ton wird unverändert übernommen. Eine pausierte Umwandlung wird angehalten
+ *     begrenzt das Tempo. Pausieren beendet curl, die .part-Datei bleibt. Ändert sich das
+ *     Tempolimit, wird curl mit dem neuen Wert neu gestartet. HLS-Streams lädt ffmpeg.
+ *   * AV1: ffmpeg, GPU per VAAPI (10 Bit; unter Windows NVENC, QSV oder AMF), CPU per
+ *     SVT-AV1. Der Ton wird unverändert übernommen. Eine pausierte Umwandlung wird angehalten
  *     (SIGSTOP, unter Windows NtSuspendProcess).
  *   * Sprachen: Das ZDF liefert jede Sprache als eigene MP4-Datei (…a1a2… Deutsch,
  *     …a3a4… Englisch, …a5a6… Audiodeskription). Die Suche fasst diese Fassungen zu
@@ -26,15 +22,16 @@
  *   * Fertige Downloads heißen erst nach der Größenprüfung <Name>.mp4.
  *   * AV1-Ergebnisse entstehen in einer versteckten Temp-Datei und werden geprüft
  *     (AV1-Spur, Dauer). Ist das Ergebnis nicht kleiner, bleibt die MP4-Datei.
- *   * Die Warteschlange steht in ~/.mediathek-downloader/warteschlange.tsv. Nach dem
- *     Start sind offene Aufträge pausiert und warten auf "Fortsetzen".
+ *   * Die Warteschlange steht in warteschlange.tsv im Datenordner. Nach dem Start sind
+ *     offene Aufträge pausiert.
  *
- * Linux und Windows: Was sich unterscheidet (Prozesse, Pipes, freier Platz), steht im
- * Abschnitt Prozesse hinter G_OS_WIN32; alles andere ist für beide gleich.
+ * Linux und Windows: Unterschiede stehen hinter G_OS_WIN32, die meisten (Prozesse, Pipes,
+ * freier Platz) im Abschnitt Prozesse.
  *
- * Aufbau dieser Datei: Konfiguration – kleine Helfer – Protokoll – Prozesse –
- * JSON-Leser – Suche – Pfade – Warteschlange (Speichern, Laden) – Download –
- * Umwandlung – Verteiler – öffentliche Schnittstelle
+ * Aufbau dieser Datei: Konfiguration – kleine Helfer – Protokoll – Prozesse – JSON-Leser –
+ * Suche (MediathekViewWeb, Netzkino, NRK) – Pfade – Verlauf – Titelbilder und Kategorien –
+ * IMDb – Warteschlange (Speichern, Laden) – Download – HLS-Streams – Umwandlung – Intros und
+ * Rückblicke – Verteiler – öffentliche Schnittstelle (Datenordner, Updates, Autostart)
  *
  * Namenskonventionen: md_* = öffentliche Schnittstelle (md_core.h), q.* = globaler
  * Zustand der Warteschlange (geschützt durch q.lock), GROSSBUCHSTABEN = Konstanten.
@@ -110,6 +107,8 @@
 #define COVER_FRAME_WIDTH "384"
 #define CURL_HTTP_ERROR 22                       /* Exit-Code von curl -f bei 4xx/5xx */
 #define SEARCH_CACHE_SECONDS (6 * 3600)         /* so lange gilt die Liste der Vorschau */
+#define SEARCH_PARALLEL 6       /* so viele Anfragen an MediathekViewWeb gleichzeitig */
+#define SEARCH_URGENT_EXTRA 4   /* eilige Anfragen dürfen so viele zusätzlich stellen */
 #define PAGE_SIZE 500               /* Einträge je Anfrage */
 #define SEARCH_MAX 3000             /* mehr Treffer lädt die Suche nicht */
 #define BROWSE_MIN_SECONDS 1200     /* Stöbern ohne Suchbegriff: Mindestlänge für Serien */
@@ -133,13 +132,15 @@ static const double QUALITY_KBIT_PER_SECOND[] = {6660, 3360, 808};
 #define QUEUE_HEADER "#mediathek-downloader-warteschlange 1"
 #define QUEUE_HEADER_OLD "#zdf-downloader-warteschlange 1"
 #define OLD_APP_DIR ".zdf-downloader"
-#define LEGACY_APP_DIR ".mediathek-downloader"  /* bis 2.2: immer im Benutzerordner */
+#define LEGACY_APP_DIR ".mediathek-downloader"  /* alter fester Datenordner im Benutzerordner */
 #define DATA_DIR_NAME "Mediathek Downloader"    /* Unterordner im gewählten Ordner */
 #define LOG_MAX_BYTES (2 * 1024 * 1024)
+#define LOG_FLUSH_SECONDS 15        /* so lange warten Protokollzeilen höchstens im Speicher */
 #define CACHE_SEARCH_KEEP_SECONDS (2 * 24 * 3600)
+#define CACHE_LIST_KEEP_SECONDS (30 * 24 * 3600)   /* Listen der Vorschau für den schnellen Start */
 #define HISTORY_CHECK_SECONDS 10    /* so alt darf das Wissen über vorhandene Dateien sein */
 #define CACHE_DIR_NAME "Zwischenspeicher"
-#define OLD_CACHE_DIR_NAME "bilder"             /* bis 2.2 */
+#define OLD_CACHE_DIR_NAME "bilder"             /* alter Name des Zwischenspeichers */
 #define POINTER_DIR "mediathek-downloader"      /* in ~/.config bzw. %LOCALAPPDATA% */
 #define POINTER_FILE "datenordner"              /* gewählter Ordner, fehlt = Standard */
 #define HISTORY_FILE "verlauf.tsv"
@@ -279,6 +280,9 @@ static struct {
 
 static char *g_app_dir, *g_log_path;
 static GMutex g_log_lock;
+/* Protokollzeilen, die noch nicht in der Datei stehen (g_log_lock), und seit wann */
+static GString *g_log_pending;
+static gint64 g_log_pending_since;
 
 /* ---------------------------------------------------------------------------
  * Kleine Helfer
@@ -323,6 +327,23 @@ static gint64 file_size(const char *path)
 {
     GStatBuf st;
     return g_stat(path, &st) == 0 ? (gint64)st.st_size : -1;
+}
+
+/* Datei des Zwischenspeichers schreiben, aber nur, wenn sich der Inhalt ändert (length < 0:
+ * bis zur Null). Steht schon dasselbe darin, setzt touch nur die Änderungszeit neu, für
+ * Dateien, deren Alter zählt; sonst bleibt alles, wie es ist. */
+static bool write_if_changed(const char *path, const char *data, gssize length, bool touch)
+{
+    gsize size = length < 0 ? strlen(data) : (gsize)length;
+    char *old = NULL;
+    gsize old_size = 0;
+    bool same = file_size(path) == (gint64)size &&
+                g_file_get_contents(path, &old, &old_size, NULL) && old_size == size &&
+                !memcmp(old, data, size);
+    g_free(old);
+    if (!same) return g_file_set_contents(path, data, (gssize)size, NULL);
+    if (touch) g_utime(path, NULL);
+    return true;
 }
 
 /* Sekunden seit einem festen Zeitpunkt */
@@ -374,6 +395,35 @@ static char *result_path(const char *target)
 /* ---------------------------------------------------------------------------
  * Protokoll
  * ------------------------------------------------------------------------- */
+/* Wartende Zeilen anhängen (g_log_lock gehalten) */
+static void log_write_locked(void)
+{
+    if (!g_log_pending || !g_log_pending->len || !md_log_path()) return;
+    FILE *f = g_fopen(md_log_path(), "a");
+    if (f) {
+        fwrite(g_log_pending->str, 1, g_log_pending->len, f);
+        fclose(f);
+    }
+    g_string_truncate(g_log_pending, 0);
+}
+
+void md_log_flush(void)
+{
+    g_mutex_lock(&g_log_lock);
+    log_write_locked();
+    g_mutex_unlock(&g_log_lock);
+}
+
+/* Zeilen schreiben, die schon LOG_FLUSH_SECONDS warten */
+static void log_flush_due(void)
+{
+    g_mutex_lock(&g_log_lock);
+    if (g_log_pending && g_log_pending->len &&
+        g_get_monotonic_time() - g_log_pending_since >= LOG_FLUSH_SECONDS * G_USEC_PER_SEC)
+        log_write_locked();
+    g_mutex_unlock(&g_log_lock);
+}
+
 void md_log(const char *format, ...)
 {
     if (!g_log_path) return;
@@ -387,13 +437,66 @@ void md_log(const char *format, ...)
     localtime_r(&t, &tm);
     strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
     g_mutex_lock(&g_log_lock);
-    FILE *f = g_fopen(md_log_path(), "a");
-    if (f) {
-        fprintf(f, "%s  %s\n", stamp, text);
-        fclose(f);
-    }
+    if (!g_log_pending) g_log_pending = g_string_sized_new(1024);
+    if (!g_log_pending->len) g_log_pending_since = g_get_monotonic_time();
+    g_string_append_printf(g_log_pending, "%s  %s\n", stamp, text);
     g_mutex_unlock(&g_log_lock);
     g_free(text);
+}
+
+/* Absturz oder Abbruch per Signal: Wartendes noch in die Datei, dann wie ohne Handler enden.
+ * Ohne Sperre und ohne stdio, der Absturz kann mitten in md_log liegen. */
+static void log_on_fatal_signal(int sig)
+{
+    signal(sig, SIG_DFL);
+    const char *path = md_log_path();
+    GString *pending = g_log_pending;
+    if (path && pending && pending->len) {
+        int fd = g_open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+        if (fd >= 0) {
+            const char *p = pending->str;
+            gsize left = pending->len;
+            while (left > 0) {
+                gssize n = write(fd, p, left);
+                if (n <= 0) break;
+                p += n;
+                left -= (gsize)n;
+            }
+            close(fd);
+        }
+        pending->len = 0;
+    }
+    raise(sig);
+}
+
+static void log_on_exit(void)
+{
+    if (g_mutex_trylock(&g_log_lock)) {
+        log_write_locked();
+        g_mutex_unlock(&g_log_lock);
+    }
+}
+
+/* Handler nur dort, wo noch keiner steht: GUI, CLI oder Sanitizer setzen eigene */
+static void log_guard_signals(void)
+{
+    static const int SIGNALS[] = {SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGINT, SIGTERM,
+#ifndef G_OS_WIN32
+                                  SIGBUS, SIGHUP, SIGQUIT,
+#endif
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(SIGNALS); i++) {
+#ifdef G_OS_WIN32
+        void (*before)(int) = signal(SIGNALS[i], log_on_fatal_signal);
+        if (before != SIG_DFL) signal(SIGNALS[i], before);
+#else
+        struct sigaction current;
+        if (sigaction(SIGNALS[i], NULL, &current) == 0 && current.sa_handler == SIG_DFL &&
+            !(current.sa_flags & SA_SIGINFO))
+            signal(SIGNALS[i], log_on_fatal_signal);
+#endif
+    }
+    atexit(log_on_exit);
 }
 
 /* ---------------------------------------------------------------------------
@@ -608,6 +711,36 @@ static int run_capture_with(char **argv, char **out, char **err, bool low)
 static int run_capture(char **argv, char **out, char **err)
 {
     return run_capture_with(argv, out, err, false);
+}
+
+/* Wie run_capture_with, die Ausgabe aber als Bytes samt Länge (auch mit Nullbytes), etwa
+ * Rohdaten von ffmpeg über "pipe:1" statt über eine Zwischendatei. Meldungen gehen wie bei
+ * run_capture_with ohne err an stderr des Programms. -> Exit-Code, -1 = nicht gestartet */
+static int run_capture_bytes(char **argv, GByteArray **out, bool low)
+{
+    GPid pid = 0;
+    int out_fd = -1;
+    *out = NULL;
+    if (!g_spawn_async_with_pipes(NULL, argv, NULL,
+                                  G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, child_setup,
+                                  low ? GINT_TO_POINTER(1) : NULL, &pid, NULL, &out_fd, NULL,
+                                  NULL))
+        return -1;
+    adopt_child(pid, low);
+    GByteArray *data = g_byte_array_new();
+    guint8 *chunk = g_malloc(65536);
+    for (;;) {
+        int n = read(out_fd, chunk, 65536);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        g_byte_array_append(data, chunk, (guint)n);
+    }
+    g_free(chunk);
+    close(out_fd);
+    int code = 128;
+    while (!child_ended(pid, &code)) g_usleep(10 * 1000);
+    *out = data;
+    return code;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1153,24 +1286,71 @@ static bool written_since(const char *path, time_t since)
     return g_stat(path, &st) == 0 && st.st_mtime >= since;
 }
 
-static char *search_cache_path(const char *body)
+/* list: Liste der Vorschau (ohne Suchwort). Sie bleibt länger liegen, damit der Start sie auch
+ * nach Tagen ohne das Programm sofort zeigen kann. */
+static char *search_cache_path(const char *body, bool list)
 {
-    return cache_file(body, ".suche");
+    return cache_file(body, list ? ".liste" : ".suche");
 }
 
-/* Gespeicherte Suchantwort lesen, solange sie frisch ist */
-static bool search_cache_read(const char *path, char **reply)
+/* abgelaufene Antwort aus dem Zwischenspeicher genutzt: ältesten Stand merken */
+static void note_stale(gint64 *stale_since, time_t written)
+{
+    static GMutex lock;
+    if (!stale_since) return;
+    g_mutex_lock(&lock);
+    if (!*stale_since || written < *stale_since) *stale_since = written;
+    g_mutex_unlock(&lock);
+}
+
+/* Gespeicherte Suchantwort lesen, solange sie frisch ist; bei MD_CACHE_STALE in jedem Alter */
+static bool search_cache_read(const char *path, MdCache cache, gint64 *stale_since, char **reply)
 {
     GStatBuf stat_buf;
-    if (g_stat(path, &stat_buf) != 0 || time(NULL) - stat_buf.st_mtime >= SEARCH_CACHE_SECONDS)
-        return false;
-    return g_file_get_contents(path, reply, NULL, NULL);
+    if (g_stat(path, &stat_buf) != 0) return false;
+    bool old = time(NULL) - stat_buf.st_mtime >= SEARCH_CACHE_SECONDS;
+    if (old && cache != MD_CACHE_STALE) return false;
+    if (!g_file_get_contents(path, reply, NULL, NULL)) return false;
+    if (old) note_stale(stale_since, stat_buf.st_mtime);
+    return true;
+}
+
+/* Anfragen an MediathekViewWeb, die gerade laufen: höchstens SEARCH_PARALLEL. Eilige
+ * (jemand wartet darauf) bekommen den nächsten freien Platz vor denen im Hintergrund und
+ * dürfen notfalls einige Plätze darüber hinaus nehmen. */
+static GMutex api_lock;
+static GCond api_free;
+static int api_running, api_urgent_waiting;
+
+static void api_enter(bool urgent)
+{
+    g_mutex_lock(&api_lock);
+    if (urgent) {
+        api_urgent_waiting++;
+        while (api_running >= SEARCH_PARALLEL + SEARCH_URGENT_EXTRA)
+            g_cond_wait(&api_free, &api_lock);
+        api_urgent_waiting--;
+    } else {
+        while (api_running >= SEARCH_PARALLEL || api_urgent_waiting)
+            g_cond_wait(&api_free, &api_lock);
+    }
+    api_running++;
+    g_mutex_unlock(&api_lock);
+}
+
+static void api_leave(void)
+{
+    g_mutex_lock(&api_lock);
+    api_running--;
+    g_cond_broadcast(&api_free);
+    g_mutex_unlock(&api_lock);
 }
 
 /* Eine Seite der Suche abrufen; channel NULL = alle Sender */
 static bool fetch_page(const char *channel, const char *text, const char *field, int min_seconds,
-                       int offset, MdCache cache, GPtrArray *out, int *total, char **error)
+                       int offset, const MdQuery *query, GPtrArray *out, int *total, char **error)
 {
+    MdCache cache = query->cache;
     GString *body = g_string_new("{\"queries\":[");
     if (channel)
         g_string_append_printf(body, "{\"fields\":[\"channel\"],\"query\":\"%s\"}", channel);
@@ -1188,20 +1368,24 @@ static bool fetch_page(const char *channel, const char *text, const char *field,
                     "Content-Type: text/plain", "--data-binary", body->str, API_URL, NULL};
     char *reply = NULL, *messages = NULL;
     /* Antworten für die Vorschau werden aufgehoben, damit der Start ohne Netz auskommt */
-    char *saved = cache != MD_CACHE_OFF ? search_cache_path(body->str) : NULL;
+    bool list = !query->text || !*query->text;     /* Vorschau, nicht die freie Suche */
+    char *saved = cache != MD_CACHE_OFF ? search_cache_path(body->str, list) : NULL;
     int rc = 0;
     time_t asked = time(NULL);
     bool failed_before = saved && flight_begin(saved), tried = false;
     /* auch ein Neuladen muss nicht doppelt laufen, wenn ein anderer Thread gerade geholt hat */
     bool shared = saved && written_since(saved, asked) &&
                   g_file_get_contents(saved, &reply, NULL, NULL);
-    if (!shared && (cache != MD_CACHE_USE || !search_cache_read(saved, &reply))) {
+    bool from_cache = cache == MD_CACHE_USE || cache == MD_CACHE_STALE;
+    if (!shared && (!from_cache || !search_cache_read(saved, cache, query->stale_since, &reply))) {
         if (failed_before) {
             rc = 1;
         } else {
             tried = true;
+            api_enter(query->urgent);
             rc = run_capture(argv, &reply, &messages);
-            if (saved && rc == 0 && reply) g_file_set_contents(saved, reply, -1, NULL);
+            api_leave();
+            if (saved && rc == 0 && reply) write_if_changed(saved, reply, -1, true);
         }
     }
     if (saved) flight_end(saved, tried && rc != 0);
@@ -1220,20 +1404,61 @@ static bool fetch_page(const char *channel, const char *text, const char *field,
 }
 
 /* Alle Seiten einer Anfrage abrufen, begrenzt auf SEARCH_MAX */
+/* eine weitere Seite derselben Anfrage */
+typedef struct {
+    const char *channel, *text, *field;
+    int min_seconds, offset;
+    const MdQuery *query;
+    const volatile gint *cancel;
+    GPtrArray *out;
+    bool ok;
+    char *error;
+} PageTask;
+
+static void page_task_worker(gpointer data, gpointer user_data)
+{
+    (void)user_data;
+    PageTask *t = data;
+    if (t->cancel && g_atomic_int_get(t->cancel)) return;
+    int total = 0;
+    t->ok = fetch_page(t->channel, t->text, t->field, t->min_seconds, t->offset, t->query, t->out,
+                       &total, &t->error);
+}
+
 static bool fetch_all(const char *channel, const char *text, const char *field, int min_seconds,
-                      MdCache cache, GPtrArray *out, const volatile gint *cancel, bool *truncated,
-                      char **error)
+                      const MdQuery *query, GPtrArray *out, const volatile gint *cancel,
+                      bool *truncated, char **error)
 {
     int total = 0;
-    for (int offset = 0; offset < SEARCH_MAX; offset += PAGE_SIZE) {
-        if (cancel && g_atomic_int_get(cancel)) return true;
-        guint before = out->len;
-        if (!fetch_page(channel, text, field, min_seconds, offset, cache, out, &total, error))
-            return false;
-        if (out->len == before || offset + PAGE_SIZE >= total) return true;
+    if (cancel && g_atomic_int_get(cancel)) return true;
+    guint before = out->len;
+    if (!fetch_page(channel, text, field, min_seconds, 0, query, out, &total, error))
+        return false;
+    if (out->len == before || PAGE_SIZE >= total) return true;
+    /* die erste Seite nennt die Gesamtzahl: die übrigen Seiten gleichzeitig holen */
+    int pages = (MIN(total, SEARCH_MAX) + PAGE_SIZE - 1) / PAGE_SIZE - 1;
+    PageTask *tasks = g_new0(PageTask, pages);
+    GThreadPool *pool = g_thread_pool_new(page_task_worker, NULL, SEARCH_PARALLEL, FALSE, NULL);
+    for (int i = 0; i < pages; i++) {
+        tasks[i] = (PageTask){channel, text, field, min_seconds, (i + 1) * PAGE_SIZE, query,
+                              cancel, g_ptr_array_new_with_free_func(md_title_free), true, NULL};
+        g_thread_pool_push(pool, &tasks[i], NULL);
     }
-    if (truncated) *truncated = true;
-    return true;
+    g_thread_pool_free(pool, FALSE, TRUE);
+    bool ok = true;
+    for (int i = 0; i < pages; i++) {
+        if (ok && !tasks[i].ok) {
+            ok = false;
+            *error = tasks[i].error;
+            tasks[i].error = NULL;
+        }
+        while (tasks[i].out->len) g_ptr_array_add(out, g_ptr_array_steal_index(tasks[i].out, 0));
+        g_ptr_array_free(tasks[i].out, TRUE);
+        g_free(tasks[i].error);
+    }
+    g_free(tasks);
+    if (ok && total > SEARCH_MAX && truncated) *truncated = true;
+    return ok;
 }
 
 static gint hide_audio;          /* reine Tonfassungen, Podcasts und Radio ausblenden */
@@ -1351,25 +1576,74 @@ static void merge_variants(GPtrArray *raw)
 }
 
 /* Eine Mediathek abfragen; channel NULL = alle Sender (nur mit Suchwort) */
-static bool search_source(const char *channel, const MdQuery *query, GPtrArray *raw,
-                          const volatile gint *cancel, bool *truncated, char **error)
+/* Teil einer Suche: ein Sender (bei Filmen ohne Suchwort eine Rubrik davon), Netzkino oder
+ * NRK. Die Teile laufen gleichzeitig; ihre Treffer kommen danach in fester Reihenfolge
+ * zusammen, damit das Ergebnis nicht vom Zufall abhängt. */
+typedef enum { TASK_API, TASK_NETZKINO, TASK_NRK } SearchTaskKind;
+
+typedef struct {
+    SearchTaskKind kind;
+    const MdQuery *query;
+    const char *channel;        /* NULL = alle Sender */
+    const char *film_topic;     /* Rubrik der Filme, NULL = keine */
+    const volatile gint *cancel;
+    GPtrArray *raw;             /* MdTitle* */
+    bool ok, truncated;
+    char *error;
+} SearchTask;
+
+static void netzkino_fetch(const MdQuery *query, GPtrArray *out);
+static void nrk_fetch(const MdQuery *query, GPtrArray *out);
+
+static void search_task_worker(gpointer data, gpointer user_data)
 {
+    (void)user_data;
+    SearchTask *task = data;
+    const MdQuery *query = task->query;
+    task->ok = true;
+    if (task->cancel && g_atomic_int_get(task->cancel)) return;
+    if (task->kind == TASK_NETZKINO) {
+        netzkino_fetch(query, task->raw);
+        return;
+    }
+    if (task->kind == TASK_NRK) {
+        nrk_fetch(query, task->raw);
+        return;
+    }
     const char *text = query->text ? query->text : "";
     const char *both = "\"topic\",\"title\"";
     int min_seconds = query->min_minutes * 60;
-    bool ok = true;
-    if (!*text && query->kind == MD_KIND_FILMS) {
-        for (size_t i = 0; ok && i < G_N_ELEMENTS(FILM_TOPICS); i++)
-            ok = fetch_all(channel, FILM_TOPICS[i], "\"topic\"", min_seconds, query->cache, raw,
-                           cancel, truncated, error);
-    } else if (!*text && query->kind == MD_KIND_SERIES) {
-        ok = fetch_all(channel, "", both, MAX(min_seconds, BROWSE_MIN_SECONDS), query->cache, raw,
-                       cancel, truncated, error);
+    if (task->film_topic)
+        task->ok = fetch_all(task->channel, task->film_topic, "\"topic\"", min_seconds, query,
+                             task->raw, task->cancel, &task->truncated, &task->error);
+    else if (!*text && query->kind == MD_KIND_SERIES)
+        task->ok = fetch_all(task->channel, "", both, MAX(min_seconds, BROWSE_MIN_SECONDS), query,
+                             task->raw, task->cancel, &task->truncated, &task->error);
+    else
+        task->ok = fetch_all(task->channel, text, both, min_seconds, query, task->raw,
+                             task->cancel, &task->truncated, &task->error);
+}
+
+static void search_task_add(GPtrArray *tasks, SearchTaskKind kind, const MdQuery *query,
+                            const char *channel, const char *film_topic,
+                            const volatile gint *cancel)
+{
+    SearchTask *task = g_new0(SearchTask, 1);
+    *task = (SearchTask){kind, query, channel, film_topic, cancel,
+                         g_ptr_array_new_with_free_func(md_title_free), false, false, NULL};
+    g_ptr_array_add(tasks, task);
+}
+
+/* Sender (channel NULL = alle) als Teile der Suche anlegen */
+static void search_tasks_for(GPtrArray *tasks, const MdQuery *query, const char *channel,
+                             const volatile gint *cancel)
+{
+    if ((!query->text || !*query->text) && query->kind == MD_KIND_FILMS) {
+        for (size_t i = 0; i < G_N_ELEMENTS(FILM_TOPICS); i++)
+            search_task_add(tasks, TASK_API, query, channel, FILM_TOPICS[i], cancel);
     } else {
-        ok = fetch_all(channel, text, both, min_seconds, query->cache, raw, cancel, truncated,
-                       error);
+        search_task_add(tasks, TASK_API, query, channel, NULL, cancel);
     }
-    return ok;
 }
 
 /* Liste aus Texten lesen -> Texte durch Zeilenumbruch getrennt */
@@ -1490,7 +1764,7 @@ static void netzkino_write_info(const NetzkinoPost *p, const char *website)
     bool usable = g_str_has_prefix(image, "https://") && !strpbrk(image, " \\'");
     char *info = g_strdup_printf("%s\n%s%s\n%s", usable ? image : "", *fsk ? "FSK " : "", fsk,
                                  p->genres ? p->genres : "");
-    g_file_set_contents(path, info, -1, NULL);
+    write_if_changed(path, info, -1, false);    /* bei jedem Lesen der Filmliste */
     g_free(info);
     g_free(fsk);
     g_free(image);
@@ -1568,11 +1842,12 @@ static void netzkino_fetch(const MdQuery *query, GPtrArray *out)
     GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (size_t i = 0; i < G_N_ELEMENTS(NETZKINO_CATEGORIES); i++) {
         char *url = g_strdup_printf(NETZKINO_API "%d.json?d=www&l=de-DE", NETZKINO_CATEGORIES[i]);
-        char *saved = search_cache_path(url), *reply = NULL, *messages = NULL;
+        char *saved = search_cache_path(url, true), *reply = NULL, *messages = NULL;
         char *argv[] = {CURL_CMD, "-sS", "-f", "-L", "-m", "60", "-A", USER_AGENT, url, NULL};
-        if (query->cache == MD_CACHE_REFRESH || !search_cache_read(saved, &reply)) {
+        if (query->cache == MD_CACHE_REFRESH ||
+            !search_cache_read(saved, query->cache, query->stale_since, &reply)) {
             if (run_capture(argv, &reply, &messages) == 0 && reply)
-                g_file_set_contents(saved, reply, -1, NULL);
+                write_if_changed(saved, reply, -1, true);
             else md_log("Netzkino nicht erreichbar: %s", url);
         }
         if (reply) netzkino_parse(reply, query, out, seen);
@@ -1708,20 +1983,25 @@ static char *json_pick_image(const JsonNode *list, int width)
 }
 
 /* Adresse laden. max_age > 0: aus dem Zwischenspeicher, solange jünger; < 0: für immer */
-static char *fetch_url(const char *url, int max_age, MdCache cache)
+static char *fetch_url(const char *url, int max_age, MdCache cache, gint64 *stale_since)
 {
     char *saved = cache_file(url, ".api"), *reply = NULL;
     time_t asked = time(NULL);
     bool failed_before = flight_begin(saved), failed = false;
     GStatBuf st;
-    bool fresh = (cache != MD_CACHE_REFRESH || written_since(saved, asked)) &&
-                 g_stat(saved, &st) == 0 && (max_age < 0 || time(NULL) - st.st_mtime < max_age);
-    if ((!fresh || !g_file_get_contents(saved, &reply, NULL, NULL)) && !failed_before) {
+    bool exists = g_stat(saved, &st) == 0;
+    bool old = exists && max_age >= 0 && time(NULL) - st.st_mtime >= max_age;
+    bool fresh = (cache != MD_CACHE_REFRESH || written_since(saved, asked)) && exists &&
+                 (!old || cache == MD_CACHE_STALE);
+    if (fresh && old && g_file_get_contents(saved, &reply, NULL, NULL))
+        note_stale(stale_since, st.st_mtime);
+    if ((!fresh || (!reply && !g_file_get_contents(saved, &reply, NULL, NULL))) &&
+        !failed_before) {
         char *messages = NULL;
         char *argv[] = {CURL_CMD, "-sS", "-f", "-L", "-m", "60", "-A", USER_AGENT, "--url",
                         (char *)url, NULL};
         if (run_capture(argv, &reply, &messages) == 0 && reply) {
-            g_file_set_contents(saved, reply, -1, NULL);
+            write_if_changed(saved, reply, -1, true);
         } else {
             md_log("Nicht erreichbar: %s", url);
             g_clear_pointer(&reply, g_free);
@@ -1752,7 +2032,7 @@ static void write_saved_info(const char *website, const char *image, const char 
     char *path = cache_file(website, ".info");
     bool usable = image && g_str_has_prefix(image, "https://") && !strpbrk(image, " \\'\n");
     char *info = g_strdup_printf("%s\n\n%s", usable ? image : "", genres ? genres : "");
-    g_file_set_contents(path, info, -1, NULL);
+    write_if_changed(path, info, -1, false);    /* bei jedem Lesen des Katalogs */
     g_free(info);
     g_free(path);
 }
@@ -1763,6 +2043,7 @@ static void write_saved_info(const char *website, const char *image, const char 
 typedef struct {
     char *id;                   /* "humoretaten" */
     MdCache cache;
+    gint64 *stale_since;
     GPtrArray *titles;          /* MdTitle* */
 } NrkSeries;
 
@@ -1845,7 +2126,7 @@ static void nrk_series_worker(gpointer data, gpointer user_data)
     NrkSeries *s = data;
     s->titles = g_ptr_array_new_with_free_func(md_title_free);
     char *url = g_strconcat(NRK_CATALOG, s->id, NULL);
-    char *reply = fetch_url(url, SEARCH_CACHE_SECONDS, s->cache);
+    char *reply = fetch_url(url, SEARCH_CACHE_SECONDS, s->cache, s->stale_since);
     if (reply) nrk_parse_catalog(reply, s->id, s->titles);
     g_free(reply);
     g_free(url);
@@ -1877,7 +2158,8 @@ static void nrk_fetch(const MdQuery *query, GPtrArray *out)
     } else {
         url = g_strdup(NRK_API "/tv/pages/frontpage");
     }
-    char *reply = search && !*words ? NULL : fetch_url(url, SEARCH_CACHE_SECONDS, query->cache);
+    char *reply = search && !*words ? NULL
+                  : fetch_url(url, SEARCH_CACHE_SECONDS, query->cache, query->stale_since);
     JsonNode *root = json_tree(reply);
     GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
     GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -1899,6 +2181,7 @@ static void nrk_fetch(const MdQuery *query, GPtrArray *out)
         NrkSeries *s = g_new0(NrkSeries, 1);
         s->id = g_strdup(ids->pdata[i]);
         s->cache = query->cache;
+        s->stale_since = query->stale_since;
         g_ptr_array_add(series, s);
         g_thread_pool_push(pool, s, NULL);
     }
@@ -2126,18 +2409,44 @@ GPtrArray *md_search(const MdQuery *query, const volatile gint *cancel, bool *tr
     int channels = 0;
     for (size_t i = 0; i < G_N_ELEMENTS(SOURCES); i++)
         channels += (sources & SOURCES[i].source) && SOURCES[i].query;
+    GPtrArray *tasks = g_ptr_array_new();
     if (query->text && *query->text && channels > 1) {
         /* Suchwort: eine Anfrage über alle Sender statt einer je Sender; title_matches
          * sortiert die nicht gewählten aus */
-        ok = search_source(NULL, query, raw, cancel, truncated, error);
+        search_tasks_for(tasks, query, NULL, cancel);
     } else {
-        for (size_t i = 0; ok && i < G_N_ELEMENTS(SOURCES); i++)
+        for (size_t i = 0; i < G_N_ELEMENTS(SOURCES); i++)
             if ((sources & SOURCES[i].source) && SOURCES[i].query)
-                ok = search_source(SOURCES[i].query, query, raw, cancel, truncated, error);
+                search_tasks_for(tasks, query, SOURCES[i].query, cancel);
     }
-    if (ok && (sources & MD_SOURCE_NETZKINO) && query->kind != MD_KIND_SERIES)
-        netzkino_fetch(query, raw);
-    if (ok && (sources & MD_SOURCE_NRK) && query->kind != MD_KIND_FILMS) nrk_fetch(query, raw);
+    if ((sources & MD_SOURCE_NETZKINO) && query->kind != MD_KIND_SERIES)
+        search_task_add(tasks, TASK_NETZKINO, query, NULL, NULL, cancel);
+    if ((sources & MD_SOURCE_NRK) && query->kind != MD_KIND_FILMS)
+        search_task_add(tasks, TASK_NRK, query, NULL, NULL, cancel);
+    /* api_enter begrenzt die Anfragen an MediathekViewWeb über alle Suchen hinweg; die Threads
+     * hier warten meist nur aufs Netz */
+    if (tasks->len == 1) {
+        search_task_worker(tasks->pdata[0], NULL);
+    } else {
+        GThreadPool *pool = g_thread_pool_new(search_task_worker, NULL, SEARCH_PARALLEL + 2,
+                                              FALSE, NULL);
+        for (guint i = 0; i < tasks->len; i++) g_thread_pool_push(pool, tasks->pdata[i], NULL);
+        g_thread_pool_free(pool, FALSE, TRUE);
+    }
+    for (guint i = 0; i < tasks->len; i++) {
+        SearchTask *task = tasks->pdata[i];
+        if (ok && !task->ok) {
+            ok = false;
+            *error = task->error;
+            task->error = NULL;
+        }
+        if (truncated && task->truncated) *truncated = true;
+        while (task->raw->len) g_ptr_array_add(raw, g_ptr_array_steal_index(task->raw, 0));
+        g_ptr_array_free(task->raw, TRUE);
+        g_free(task->error);
+        g_free(task);
+    }
+    g_ptr_array_free(tasks, TRUE);
     if (!ok) {
         g_ptr_array_free(raw, TRUE);
         return NULL;
@@ -2273,8 +2582,8 @@ char *md_title_key(const MdTitle *t)
 /* ---------------------------------------------------------------------------
  * Verlauf
  *
- * Merkt sich jede fertige Datei in ~/.mediathek-downloader/verlauf.tsv. So bleibt eine Folge
- * auch dann als geladen erkennbar, wenn der Speicherort inzwischen ein anderer ist.
+ * Merkt sich jede fertige Datei in verlauf.tsv im Datenordner. So bleibt eine Folge auch
+ * dann als geladen erkennbar, wenn der Speicherort inzwischen ein anderer ist.
  * -------------------------------------------------------------------------*/
 typedef struct {
     char *key;
@@ -2748,6 +3057,7 @@ void md_folder_check_apply(const MdFolderCheck *check, bool relink, bool add, bo
     g_mutex_lock(&q.lock);
     GHashTableIter iter;
     gpointer value;
+    bool changed = false;
     for (guint i = 0; relink && i < check->moved->len; i++) {
         const MdMovedFile *m = check->moved->pdata[i];
         g_hash_table_iter_init(&iter, q.history);
@@ -2757,6 +3067,7 @@ void md_folder_check_apply(const MdFolderCheck *check, bool relink, bool add, bo
             g_free(h->e.path);
             h->e.path = g_strdup(m->to);
             h->e.size = MAX(file_size(m->to), 0);
+            changed = true;
         }
     }
     for (guint i = 0; add && i < check->found->len; i++) {
@@ -2772,10 +3083,12 @@ void md_folder_check_apply(const MdFolderCheck *check, bool relink, bool add, bo
         h->e.size = f->size;
         h->e.finished = f->modified;
         g_hash_table_replace(q.history, h->key, h);
+        changed = true;
     }
     for (guint i = 0; forget && i < check->missing->len; i++)
-        g_hash_table_foreach_remove(q.history, history_has_path, check->missing->pdata[i]);
-    history_save();
+        changed |= g_hash_table_foreach_remove(q.history, history_has_path,
+                                               check->missing->pdata[i]) > 0;
+    if (changed) history_save();
     g_mutex_unlock(&q.lock);
 }
 
@@ -3123,7 +3436,7 @@ static char *page_info_fetch(const char *website, bool *failed)
     if (rc == CURL_HTTP_ERROR && code && (!strcmp(code, "\n404") || !strcmp(code, "\n410"))) {
         g_free(info);                   /* Seite ist weg: nicht bei jedem Start fragen */
         info = page_gone_info(website);
-        g_file_set_contents(path, info, -1, NULL);
+        write_if_changed(path, info, -1, true);
     } else if (rc != 0) {               /* vorübergehend: beim nächsten Start neu versuchen */
         md_log("Seite nicht geladen (curl %d%s): %s", rc, code ? code : "", website);
         *failed = true;
@@ -3132,7 +3445,7 @@ static char *page_info_fetch(const char *website, bool *failed)
         if (ard) ard_page_info(reply, fresh);
         else html_page_info(website, reply, fresh);
         if (strcmp(fresh->str, PAGE_INFO_UNKNOWN))
-            g_file_set_contents(path, fresh->str, (gssize)fresh->len, NULL);
+            write_if_changed(path, fresh->str, (gssize)fresh->len, true);
         g_free(info);
         info = g_string_free(fresh, FALSE);
     }
@@ -3148,7 +3461,7 @@ static void add_genre(GPtrArray *genres, const char *name)
     static const struct {
         const char *from, *to;
     } NAMES[] = {
-        {"Spielfilm", NULL},    /* stand bis 1.3.0 im Zwischenspeicher, sagt nichts über den Film */
+        {"Spielfilm", NULL},    /* steht in alten Einträgen des Zwischenspeichers, sagt nichts über den Film */
         {"Short", NULL}, {"Adult", NULL},
         {"Comedy", "Komödie"}, {"Romance", "Romanze"}, {"Crime", "Krimi"},
         {"Documentary", "Dokumentation"}, {"Family", "Familie"}, {"Adventure", "Abenteuer"},
@@ -3283,7 +3596,7 @@ static char *cover_file(const char *website, const char *video)
     if (file_size(path) <= 0 && video && *video) cover_from_video(video, path);
     bool found = file_size(path) > 0;
     if (found) g_unlink(marker);
-    else g_file_set_contents(marker, info ? "" : "?", -1, NULL);
+    else write_if_changed(marker, info ? "" : "?", -1, true);
     g_free(info);
     g_free(marker);
     if (found) return path;
@@ -3403,7 +3716,7 @@ static char *imdb_lookup(const char *name, bool is_film, int *year)
     if (answered) {
         id = imdb_pick(reply, name, is_film, year);
         char *line = id ? g_strdup_printf("%s %d", id, year ? *year : 0) : g_strdup("-");
-        g_file_set_contents(saved, line, -1, NULL);
+        write_if_changed(saved, line, -1, true);
         g_free(line);
     }
     flight_end(saved, !answered);
@@ -3429,67 +3742,66 @@ char *md_imdb_url(const char *name, bool is_film)
     return url;
 }
 
+/* Die Datendateien kommen gepackt. curl reicht sie direkt an gzip weiter, so landet die gepackte
+ * Fassung nie auf der Platte. gzip scheitert, wenn der Strom abbricht oder leer bleibt: Sein
+ * Exit-Code zeigt damit auch einen Fehler von curl an. */
+#define IMDB_FETCH_ARGS CURL_CMD, "-sS", "-f", "-L", "-A", USER_AGENT, "-m"
+
 /* Datendatei der Bewertungen laden, wenn sie fehlt oder alt ist -> Pfad */
 static char *imdb_ratings_file(void)
 {
     static GMutex lock;
+    static const char SCRIPT[] = "out=$1; shift; \"$@\" | gzip -dc > \"$out\"";
     char *dir = cache_dir();
     char *path = g_build_filename(dir, "imdb-bewertungen.tsv", NULL);
-    char *packed = g_strconcat(path, ".part.gz", NULL), *plain = g_strconcat(path, ".part", NULL);
+    char *plain = g_strconcat(path, ".part", NULL);
     GStatBuf stat_buf;
     g_mutex_lock(&lock);
     if (g_stat(path, &stat_buf) != 0 || time(NULL) - stat_buf.st_mtime >= IMDB_RATINGS_SECONDS) {
-        char *fetch[] = {CURL_CMD, "-sS", "-f", "-L", "-m", "120", "-A", USER_AGENT, "-o", packed,
-                         IMDB_RATINGS_URL, NULL};
-        char *unpack[] = {"gzip", "-df", packed, NULL};
-        char *messages = NULL, *more = NULL;
-        if (run_capture(fetch, NULL, &messages) == 0 && run_capture(unpack, NULL, &more) == 0)
-            g_rename(plain, path);
-        else md_log("IMDb-Bewertungen nicht geladen");
-        g_unlink(packed);
+        char *fetch[] = {"sh", "-c", (char *)SCRIPT, "sh", plain, IMDB_FETCH_ARGS, "120",
+                         "--url", IMDB_RATINGS_URL, NULL};
+        char *messages = NULL;
+        if (run_capture(fetch, NULL, &messages) != 0 || g_rename(plain, path) != 0)
+            md_log("IMDb-Bewertungen nicht geladen");
         g_unlink(plain);
         g_free(messages);
-        g_free(more);
     }
     g_mutex_unlock(&lock);
     g_free(dir);
-    g_free(packed);
     g_free(plain);
     return path;
 }
 
 /* Datendatei der Titel laden und auf Kennung und Genres eindampfen -> Pfad. Sie ist groß und
- * ändert sich kaum, darum nur selten. Scheitert es, bleibt es für diesen Programmlauf dabei. */
+ * ändert sich kaum, darum nur selten. Scheitert es, bleibt es für diesen Programmlauf dabei.
+ * Der Exit-Code von gzip kommt über Kanal 3 heraus, sh kennt kein pipefail. */
 static char *imdb_genres_file(void)
 {
     static GMutex lock;
     static bool failed;
     static const char SCRIPT[] =
-        "gzip -dc \"$1\" | grep -E '^tt[0-9]+\\s(movie|tvMovie|tvSeries|tvMiniSeries)\\s' "
-        "| cut -f1,9 | grep -v '\\\\N$' > \"$2\"";
+        "out=$1; shift; "
+        "status=$( { { \"$@\" | gzip -dc; echo $? >&3; } "
+        "| grep -E '^tt[0-9]+\\s(movie|tvMovie|tvSeries|tvMiniSeries)\\s' "
+        "| cut -f1,9 | grep -v '\\\\N$' > \"$out\"; } 3>&1 ); [ \"$status\" = 0 ]";
     char *dir = cache_dir();
     char *path = g_build_filename(dir, "imdb-kategorien.tsv", NULL);
-    char *packed = g_strconcat(path, ".part.gz", NULL), *plain = g_strconcat(path, ".part", NULL);
+    char *plain = g_strconcat(path, ".part", NULL);
     GStatBuf stat_buf;
     g_mutex_lock(&lock);
     if (!failed &&
         (g_stat(path, &stat_buf) != 0 || time(NULL) - stat_buf.st_mtime >= IMDB_GENRES_SECONDS)) {
-        char *fetch[] = {CURL_CMD, "-sS", "-f", "-L", "-m", "1800", "-A", USER_AGENT, "-o", packed,
-                         IMDB_GENRES_URL, NULL};
-        char *unpack[] = {"sh", "-c", (char *)SCRIPT, "sh", packed, plain, NULL};
-        char *messages = NULL, *more = NULL;
+        char *fetch[] = {"sh", "-c", (char *)SCRIPT, "sh", plain, IMDB_FETCH_ARGS, "1800",
+                         "--url", IMDB_GENRES_URL, NULL};
+        char *messages = NULL;
         failed = run_capture(fetch, NULL, &messages) != 0 ||
-                 run_capture(unpack, NULL, &more) != 0 || file_size(plain) < IMDB_GENRES_MIN_SIZE ||
-                 g_rename(plain, path) != 0;
+                 file_size(plain) < IMDB_GENRES_MIN_SIZE || g_rename(plain, path) != 0;
         if (failed) md_log("IMDb-Kategorien nicht geladen");
-        g_unlink(packed);
         g_unlink(plain);
         g_free(messages);
-        g_free(more);
     }
     g_mutex_unlock(&lock);
     g_free(dir);
-    g_free(packed);
     g_free(plain);
     return path;
 }
@@ -3641,13 +3953,24 @@ static GString *queue_text(void)
     return out;
 }
 
-/* Text schreiben (ohne q.lock: bei Tausenden Aufträgen dauert das, samt fsync) */
+/* Zuletzt geschriebener oder geladener Text; nur der Verteiler und danach md_shutdown greifen
+ * darauf zu */
+static char *queue_written;
+
+/* Text schreiben (ohne q.lock: bei Tausenden Aufträgen dauert das, samt fsync). Gleicht er dem
+ * zuletzt geschriebenen, bleibt die Datei, wie sie ist: Ein startender Download etwa ändert
+ * nichts, er steht dort ohnehin als wartend. */
 static void queue_write(GString *text)
 {
+    if (!g_strcmp0(queue_written, text->str)) {
+        g_string_free(text, TRUE);
+        return;
+    }
     char *path = queue_path();
-    g_file_set_contents(path, text->str, text->len, NULL);
+    bool ok = g_file_set_contents(path, text->str, text->len, NULL);
     g_free(path);
-    g_string_free(text, TRUE);
+    g_free(queue_written);
+    queue_written = ok ? g_string_free(text, FALSE) : (g_string_free(text, TRUE), NULL);
 }
 
 /* Warteschlange sichern lassen (q.lock gehalten). Der Verteiler schreibt sie, so blockiert
@@ -3684,7 +4007,8 @@ static void queue_load(void)
     g_free(path);
     if (!found) return;
     char **lines = g_strsplit(text, "\n", -1);
-    g_free(text);
+    g_free(queue_written);
+    queue_written = text;               /* steht so schon in der Datei */
     if (!lines[0] ||
         (strcmp(lines[0], QUEUE_HEADER) && strcmp(lines[0], QUEUE_HEADER_OLD))) {
         g_strfreev(lines);
@@ -3693,7 +4017,7 @@ static void queue_load(void)
     for (int i = 1; lines[i]; i++) {
         char **f = g_strsplit(lines[i], "\t", -1);
         guint fields = g_strv_length(f);
-        if (fields == 19 || fields == 20) {    /* bis 1.7.0 ohne Qualität */
+        if (fields == 19 || fields == 20) {    /* altes Format ohne Qualität */
             Job *j = g_new0(Job, 1);
             j->id = ++q.next_id;
             j->state = (MdJobState)CLAMP(atoi(f[0]), MD_JOB_WAITING, MD_JOB_FAILED);
@@ -3840,6 +4164,7 @@ static void worker_finish(Job *j)
 static void job_fail(Job *j, const char *message)
 {
     md_log("FEHLER %s: %s", j->title, message);
+    md_log_flush();
     job_set_state(j, MD_JOB_FAILED);
     g_free(j->message);
     j->message = g_strdup(message);
@@ -4605,7 +4930,7 @@ static void add_gpu_encoder(GPtrArray *a, const char *device, const char *qualit
                      : g_strdup("");
     /* Ohne Dekodieren in der Grafikkarte rechnet der Prozessor nach 10 Bit um und lädt die
      * Bilder hoch: scale_vaapi scheitert bei manchen Dateien kurz vor dem Ende („Cannot
-     * allocate memory“, gesehen bei Notruf Hafenkante), auch mit Bildern aus dem Prozessor. */
+     * allocate memory“), auch mit Bildern aus dem Prozessor. */
     char *filter = gpu_decode
                        ? g_strdup_printf("%s%sformat=nv12|p010|vaapi,hwupload,scale_vaapi=%sformat=p010",
                                          crop ? crop : "", crop ? "," : "", size)
@@ -4776,9 +5101,10 @@ bool md_detect_bars(const char *path, MdCrop *crop)
  * Wie bei Jellyfin: Von den ersten INTRO_SCAN Sekunden einer Folge und zweier Nachbarfolgen
  * derselben Serie berechnet libchromaprint aus dem Ton, den ffmpeg dekodiert, einen
  * Audio-Fingerabdruck (ein 32-Bit-Wert je INTRO_STEP Sekunden). Die Bibliothek statt des
- * chromaprint-Muxers von ffmpeg, weil das ffmpeg unter Windows (MSYS2) ohne ihn gebaut ist. Ein Abschnitt, der in beiden Folgen gleich klingt (je Wert
- * höchstens INTRO_MAX_BITS abweichende Bits, Lücken bis INTRO_GAP), mindestens INTRO_MIN
- * und höchstens INTRO_MAX lang, ist das Intro – auch wenn vorher schon eine Szene läuft.
+ * chromaprint-Muxers von ffmpeg, weil das ffmpeg unter Windows (MSYS2) ohne ihn gebaut ist.
+ * Ein Abschnitt, der in beiden Folgen gleich klingt (je Wert höchstens INTRO_MAX_BITS
+ * abweichende Bits, Lücken bis INTRO_GAP), mindestens INTRO_MIN und höchstens INTRO_MAX lang,
+ * ist das Intro – auch wenn vorher schon eine Szene läuft.
  * Beide Nachbarn müssen ihn bestätigen: So gilt ein Rückblick auf die Vorwoche, den nur die
  * vorige Folge enthält, nicht als Intro. Anfang und Ende rücken danach auf den nächsten
  * Schnitt im Bild, denn der Fingerabdruck endet etwas früher. Ergebnisse stehen in
@@ -4907,29 +5233,18 @@ static GArray *intro_fingerprint(const char *path, IntroPart part)
         g_free(key);
         return print;
     }
-    char *tmp = NULL;
-    int fd = g_file_open_tmp("mediathek-intro-XXXXXX.pcm", &tmp, NULL);
-    if (fd < 0) {
-        g_free(key);
-        return NULL;
-    }
-    close(fd);
     char scan[16], rate[16];
     g_snprintf(scan, sizeof scan, "%d", part == PART_OUTRO ? -OUTRO_SCAN : INTRO_SCAN);
     g_snprintf(rate, sizeof rate, "%d", INTRO_RATE);
     /* Ton als 16-Bit-PCM (Little Endian wie alle Zielsysteme), mono, INTRO_RATE */
     char *argv[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
                     part == PART_OUTRO ? "-sseof" : "-t", scan, "-i", (char *)path, "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1",
-                    "-ar", rate, "-c:a", "pcm_s16le", "-f", "s16le", "-y", tmp, NULL};
-    char *data = NULL;
-    gsize length = 0;
+                    "-ar", rate, "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1", NULL};
+    GByteArray *data = NULL;
     /* läuft neben der Wiedergabe: niedrige Priorität */
-    if (run_capture_with(argv, NULL, NULL, true) == 0 &&
-        g_file_get_contents(tmp, &data, &length, NULL))
-        print = intro_fingerprint_pcm((const gint16 *)data, length / 2);
-    g_free(data);
-    g_unlink(tmp);
-    g_free(tmp);
+    if (run_capture_bytes(argv, &data, true) == 0)
+        print = intro_fingerprint_pcm((const gint16 *)data->data, data->len / 2);
+    if (data) g_byte_array_unref(data);
     if (!print) {
         g_free(key);
         return NULL;
@@ -5340,14 +5655,8 @@ static GArray *recap_print(const char *path, bool video)
         return print;
     }
     g_free(data);
-    data = NULL;
-    char *tmp = NULL;
-    int fd = g_file_open_tmp("mediathek-rueckblick-XXXXXX.raw", &tmp, NULL);
-    if (fd < 0) {
-        g_free(file);
-        return NULL;
-    }
-    close(fd);
+    /* Rohdaten (Ton einer ganzen Folge: einige zehn MB) kommen über die Pipe, nicht über eine
+     * Zwischendatei */
     char rate[16], filter[64], gpu_filter[160];
     g_snprintf(rate, sizeof rate, "%d", INTRO_RATE);
     g_snprintf(filter, sizeof filter, "fps=%d,scale=9:8:flags=area,format=gray", RECAP_VIDEO_FPS);
@@ -5356,7 +5665,7 @@ static GArray *recap_print(const char *path, bool video)
                RECAP_VIDEO_FPS);
     char *audio_argv[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", (char *)path,
                           "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", rate,
-                          "-c:a", "pcm_s16le", "-f", "s16le", "-y", tmp, NULL};
+                          "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1", NULL};
     /* Das Bild ganzer Folgen zu dekodieren kostet viel (AV1 in Software etwa ein Fünftel der
      * Laufzeit): darum möglichst in der Grafikkarte, die es dort auch gleich verkleinert. Kann
      * sie das Format nicht, scheitert der Filter, und es geht in Software weiter. */
@@ -5366,7 +5675,8 @@ static GArray *recap_print(const char *path, bool video)
                           "-hwaccel", gpu ? "d3d11va" : "none",
 #endif
                           "-i", (char *)path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filter,
-                          "-f", "rawvideo", "-y", tmp, NULL};
+                          "-f", "rawvideo", "pipe:1", NULL};
+    GByteArray *raw_data = NULL;
     bool done = false;
 #ifndef G_OS_WIN32
     const char *device = gpu ? render_device() : NULL;
@@ -5374,18 +5684,21 @@ static GArray *recap_print(const char *path, bool video)
         char *gpu_argv[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-hwaccel",
                             "vaapi", "-hwaccel_device", (char *)device, "-hwaccel_output_format",
                             "vaapi", "-i", (char *)path, "-map", "0:v:0", "-an", "-sn", "-dn",
-                            "-vf", gpu_filter, "-f", "rawvideo", "-y", tmp, NULL};
-        done = run_capture_with(gpu_argv, NULL, NULL, true) == 0;
+                            "-vf", gpu_filter, "-f", "rawvideo", "pipe:1", NULL};
+        done = run_capture_bytes(gpu_argv, &raw_data, true) == 0;
+        if (!done && raw_data) g_clear_pointer(&raw_data, g_byte_array_unref);
     }
 #endif
     (void)gpu_filter;
-    if (!done) done = run_capture_with(video ? video_argv : audio_argv, NULL, NULL, true) == 0;
-    if (done && g_file_get_contents(tmp, &data, &length, NULL)) {
+    if (!done) done = run_capture_bytes(video ? video_argv : audio_argv, &raw_data, true) == 0;
+    if (done) {
+        const guint8 *bytes = raw_data->data;
+        gsize size = raw_data->len;
         if (video) {
-            gsize frames = length / 72;
+            gsize frames = size / 72;
             print = g_array_sized_new(FALSE, FALSE, sizeof(guint64), (guint)frames);
             for (gsize f = 0; f < frames; f++) {
-                const guint8 *px = (const guint8 *)data + f * 72;
+                const guint8 *px = bytes + f * 72;
                 guint64 hash = 0;
                 for (int r = 0; r < 8; r++)
                     for (int c = 0; c < 8; c++)
@@ -5393,7 +5706,7 @@ static GArray *recap_print(const char *path, bool video)
                 g_array_append_val(print, hash);
             }
         } else {
-            GArray *raw = intro_fingerprint_pcm((const gint16 *)data, length / 2);
+            GArray *raw = intro_fingerprint_pcm((const gint16 *)bytes, size / 2);
             if (raw) {
                 print = g_array_sized_new(FALSE, FALSE, sizeof(guint64), raw->len);
                 for (guint i = 0; i < raw->len; i++) {
@@ -5404,9 +5717,7 @@ static GArray *recap_print(const char *path, bool video)
             }
         }
     }
-    g_free(data);
-    g_unlink(tmp);
-    g_free(tmp);
+    if (raw_data) g_byte_array_unref(raw_data);
     if (print && print->len < 16) g_clear_pointer(&print, g_array_unref);
     if (print) g_file_set_contents(file, print->data, (gssize)print->len * 8, NULL);
     g_free(file);
@@ -5708,7 +6019,7 @@ static GPtrArray *build_ffmpeg_cmd(const Job *j, bool copy, MdEncoder encoder, b
     }
 #else
     /* Windows: dekodieren in der Grafikkarte (D3D11VA, DXVA2 oder CUDA, was geht); die Bilder
-     * kommen in den Hauptspeicher zurück, Zuschneiden und Umrechnen bleiben wie bisher. Geht
+     * kommen in den Hauptspeicher zurück, Zuschneiden und Umrechnen laufen dort. Geht
      * keiner der Wege, dekodiert ffmpeg im Prozessor. */
     if (!copy && encoder == MD_ENCODER_GPU && gpu_decode)
         args_add(a, (const char *const[]){"-hwaccel", "auto", NULL});
@@ -6076,6 +6387,7 @@ static gpointer dispatcher_thread(gpointer data)
             g_mutex_lock(&q.lock);
             continue;
         }
+        log_flush_due();                /* kurz und selten, darum unter q.lock */
         g_cond_wait_until(&q.wake, &q.lock, g_get_monotonic_time() + G_TIME_SPAN_SECOND);
     }
     g_mutex_unlock(&q.lock);
@@ -6090,7 +6402,7 @@ static gpointer dispatcher_thread(gpointer data)
  * Ordner: "<gewählter Ordner>/Mediathek Downloader". Ohne Wahl unter Windows im
  * Installationsordner ("…\Mediathek Downloader\Daten"); unter Linux ist der Installationsordner
  * /usr nicht beschreibbar, dort bleibt es ~/.mediathek-downloader. Welcher Ordner gewählt ist,
- * steht als einziges außerhalb: in ~/.config/mediathek-downloader/datenordner.
+ * steht als einziges außerhalb: in POINTER_FILE unter ~/.config bzw. %LOCALAPPDATA%.
  * ------------------------------------------------------------------------- */
 static char *g_data_parent;     /* gewählter Ordner, NULL = Standard */
 static char *g_data_problem;    /* gewählter Ordner war beim Start nicht erreichbar */
@@ -6300,6 +6612,7 @@ bool md_set_data_parent(const char *parent, char **error)
     bool ok = true;
     GDir *dir = g_dir_open(from, 0, NULL);
     const char *name;
+    log_write_locked();                 /* Wartendes gehört noch in die alte Datei */
     while (dir && (name = g_dir_read_name(dir))) {
         if (!strcmp(name, CACHE_DIR_NAME)) continue;
         char *a = g_build_filename(from, name, NULL), *b = g_build_filename(to, name, NULL);
@@ -6335,7 +6648,7 @@ bool md_set_data_parent(const char *parent, char **error)
     return ok;
 }
 
-/* Datenordner beim Start festlegen; Daten älterer Versionen ziehen mit */
+/* Datenordner beim Start festlegen; alte Datenordner ziehen mit um */
 static void choose_data_dir(void)
 {
     char *pointer = pointer_path(), *parent = NULL;
@@ -6351,12 +6664,12 @@ static void choose_data_dir(void)
         g_clear_pointer(&parent, g_free);
         dir = md_default_data_dir();
     }
-    /* Bis Version 1.2 hieß das Programm ZDF-Downloader */
+    /* Datenordner unter dem alten Programmnamen (ZDF-Downloader) übernehmen */
     char *legacy = legacy_app_dir(), *oldest = g_build_filename(g_get_home_dir(), OLD_APP_DIR, NULL);
     if (g_file_test(oldest, G_FILE_TEST_IS_DIR) && !g_file_test(legacy, G_FILE_TEST_EXISTS))
         g_rename(oldest, legacy);
     g_free(oldest);
-    /* bis 2.2 lag alles in ~/.mediathek-downloader */
+    /* Inhalt des alten festen Datenordners ~/.mediathek-downloader in den aktuellen holen */
     if (strcmp(legacy, dir) && has_app_files(legacy) && !has_app_files(dir) &&
         !g_data_problem) {
         g_mkdir_with_parents(dir, 0755);
@@ -6401,13 +6714,13 @@ static gpointer cache_clean_thread(gpointer data)
     int removed = 0;
     time_t now = time(NULL);
     while (d && (name = g_dir_read_name(d))) {
-        bool print = g_str_has_suffix(name, "abdruck");
-        if (!g_str_has_suffix(name, ".suche") && !print) continue;
+        bool print = g_str_has_suffix(name, "abdruck"), list = g_str_has_suffix(name, ".liste");
+        if (!g_str_has_suffix(name, ".suche") && !print && !list) continue;
         char *path = g_build_filename(dir, name, NULL);
         GStatBuf st;
-        if (g_stat(path, &st) == 0 &&
-            now - st.st_mtime > (print ? RECAP_PRINT_KEEP_SECONDS : CACHE_SEARCH_KEEP_SECONDS) &&
-            g_unlink(path) == 0)
+        time_t keep = print ? RECAP_PRINT_KEEP_SECONDS
+                      : list ? CACHE_LIST_KEEP_SECONDS : CACHE_SEARCH_KEEP_SECONDS;
+        if (g_stat(path, &st) == 0 && now - st.st_mtime > keep && g_unlink(path) == 0)
             removed++;
         g_free(path);
     }
@@ -6422,6 +6735,7 @@ void md_init(bool persist)
     platform_init();
     choose_data_dir();
     log_trim();
+    log_guard_signals();
     if (persist) g_thread_unref(g_thread_new("aufräumen", cache_clean_thread, NULL));
     q.jobs = g_ptr_array_new();
     q.persist = persist;
@@ -6451,6 +6765,7 @@ void md_shutdown(void)
         g_mutex_unlock(&q.lock);
         queue_write(text);
     }
+    md_log_flush();
 }
 
 bool md_have_tools(char **missing)

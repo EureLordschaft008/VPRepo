@@ -110,7 +110,7 @@ Section "Programm"
     WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" $0
 SectionEnd
 
-; Einstellungen, Verlauf und Videos (%USERPROFILE%\.mediathek-downloader, Speicherort) bleiben
+; Datenordner ($INSTDIR\Daten oder der gewählte) und Videos bleiben: RMDir ohne /r
 Section "Uninstall"
     Delete "$SMPROGRAMS\${APP}.lnk"
     !insertmacro RemoveAppFiles

@@ -7,15 +7,11 @@
  * Zeit ohne Mausbewegung aus. Der Bus von GStreamer meldet sich über die GLib-Hauptschleife,
  * darum läuft alles im GTK-Hauptthread.
  *
- * Tasten: siehe KEY_ACTIONS; jede Aktion hat eine Taste, die sich in den Einstellungen ändern
- * lässt (md_player_key_set), dazu feste Zweittasten wie K/J/L, solange keine Aktion sie belegt.
- * → springt während des Intros ans Ende des Intros statt 10 Sekunden, während eines Rückblicks
- * an sein Ende (folgt gleich das Intro, auch darüber), während des Abspanns zur nächsten Folge
- * (ohne nächste Folge ans Ende des Abspanns).
+ * Tasten: siehe KEY_ACTIONS; jede Aktion hat eine änderbare Taste (md_player_key_set), dazu
+ * feste Zweittasten wie K/J/L, solange keine Aktion sie belegt.
  *
- * Bild im Bild: Wählt man bei laufendem Video einen anderen Reiter, zieht die Seite in ein kleines
- * Fenster über allen anderen und spielt dort weiter. Doppelklick oder der Knopf in der Leiste
- * holt sie zurück ins Hauptfenster.
+ * Bild im Bild: Die Seite wird samt Pipeline in ein kleines Fenster umgehängt, nicht neu
+ * aufgebaut.
  *
  * Priorität: Damit das Bild nicht ruckelt, wenn andere Programme den Rechner auslasten, laufen
  * die Threads von GStreamer (Lesen, Entpacken, Dekodieren) bevorzugt. Unter Linux vergibt das

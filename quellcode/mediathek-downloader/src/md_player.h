@@ -3,8 +3,7 @@
  * =======================================================
  * Eine Seite mit Bild, Zeitleiste, Ton- und Untertitelwahl auf Grundlage von GStreamer, im
  * Stack des Hauptfensters. Es gibt höchstens einen Player; ein weiterer Aufruf spielt dort die
- * neue Datei. Wechselt man bei laufendem Video die Seite, spielt er in einem kleinen Fenster
- * weiter (Bild im Bild).
+ * neue Datei.
  * Alle Funktionen laufen im GTK-Hauptthread.
  */
 #ifndef MD_PLAYER_H

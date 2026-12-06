@@ -3,7 +3,7 @@
  * ==================================================
  * Bindet md_core.c direkt ein, um an die statischen Funktionen zu kommen. Downloads laufen
  * über einen kleinen HTTP-Server auf 127.0.0.1 in diesem Programm, alle Dateien in einem
- * temporären Ordner (test_util.h). Aufruf: make test
+ * temporären Ordner (test_util.h).
  */
 #include "../src/md_core.c"
 
@@ -658,6 +658,141 @@ static void test_data_dir(void)
     g_free(saved);
     g_free(foreign);
 }
+
+static bool log_contains(const char *needle)
+{
+    char *text = NULL;
+    bool found = g_file_get_contents(md_log_path(), &text, NULL, NULL) && strstr(text, needle);
+    g_free(text);
+    return found;
+}
+
+/* Protokollzeilen warten im Speicher: auf Anforderung, nach LOG_FLUSH_SECONDS und beim Fehlschlag
+ * eines Auftrags kommen sie in die Datei. Läuft nach /daten/umzug (md_init). */
+static void test_log_buffered(void)
+{
+    if (!md_log_path()) {
+        g_test_skip("ohne md_init");
+        return;
+    }
+    md_log_flush();
+    gint64 before = file_size(md_log_path());
+    md_log("Probezeile %d", 1);
+    g_assert_cmpint(file_size(md_log_path()), ==, before);
+    md_log_flush();
+    g_assert_true(log_contains("Probezeile 1\n"));
+
+    md_log("Probezeile %d", 2);
+    log_flush_due();                                /* noch nicht fällig */
+    g_assert_false(log_contains("Probezeile 2"));
+    g_mutex_lock(&g_log_lock);
+    g_log_pending_since -= (LOG_FLUSH_SECONDS + 1) * G_USEC_PER_SEC;
+    g_mutex_unlock(&g_log_lock);
+    log_flush_due();
+    g_assert_true(log_contains("Probezeile 2\n"));
+    g_assert_cmpuint(g_log_pending->len, ==, 0);
+}
+
+/* Gleicher Inhalt: keine neue Datei (gleiche Inode), auf Wunsch nur eine neue Änderungszeit */
+static void test_write_if_changed(void)
+{
+    char *path = g_build_filename(test_dir, "zwischen.info", NULL), *text = NULL;
+    g_assert_true(write_if_changed(path, "eins", -1, false));
+    GStatBuf a, b;
+    g_assert_cmpint(g_stat(path, &a), ==, 0);
+    struct utimbuf old = {a.st_atime - 3600, a.st_mtime - 3600};
+    g_assert_cmpint(g_utime(path, &old), ==, 0);
+    g_assert_true(write_if_changed(path, "eins", -1, false));
+    g_assert_cmpint(g_stat(path, &b), ==, 0);
+    g_assert_cmpuint(a.st_ino, ==, b.st_ino);
+    g_assert_cmpint(b.st_mtime, ==, a.st_mtime - 3600);
+    g_assert_true(write_if_changed(path, "eins", 4, true));
+    g_assert_cmpint(g_stat(path, &b), ==, 0);
+    g_assert_cmpuint(a.st_ino, ==, b.st_ino);
+    g_assert_cmpint(b.st_mtime, >=, a.st_mtime);
+    g_assert_true(write_if_changed(path, "zwei", -1, true));
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "zwei");
+    g_free(text);
+    g_free(path);
+}
+
+/* Vorschau beim Start: abgelaufene Antworten nur mit MD_CACHE_STALE, mit ihrem Stand */
+static void test_stale_cache(void)
+{
+    char *path = g_build_filename(test_dir, "suche.alt", NULL), *reply = NULL;
+    g_assert_true(g_file_set_contents(path, "{}", -1, NULL));
+    gint64 since = 0;
+    g_assert_true(search_cache_read(path, MD_CACHE_USE, &since, &reply));
+    g_assert_cmpint(since, ==, 0);
+    g_clear_pointer(&reply, g_free);
+    time_t old = time(NULL) - SEARCH_CACHE_SECONDS - 60;
+    struct utimbuf times = {old, old};
+    g_assert_cmpint(g_utime(path, &times), ==, 0);
+    g_assert_false(search_cache_read(path, MD_CACHE_USE, &since, &reply));
+    g_assert_null(reply);
+    g_assert_true(search_cache_read(path, MD_CACHE_STALE, &since, &reply));
+    g_assert_cmpstr(reply, ==, "{}");
+    g_assert_cmpint(since, ==, old);
+    g_free(reply);
+    g_free(path);
+}
+
+/* Warteschlange: gleicher Text wird nicht noch einmal geschrieben */
+static void test_queue_unchanged(void)
+{
+    if (!md_app_dir()) {
+        g_test_skip("ohne md_init");
+        return;
+    }
+    char *path = queue_path();
+    g_unlink(path);
+    g_clear_pointer(&queue_written, g_free);
+    queue_write(g_string_new(QUEUE_HEADER "\n"));
+    GStatBuf a, b;
+    g_assert_cmpint(g_stat(path, &a), ==, 0);
+    g_unlink(path);
+    queue_write(g_string_new(QUEUE_HEADER "\n"));  /* unverändert: Datei bleibt weg */
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    queue_write(g_string_new(QUEUE_HEADER "\nx\n"));
+    g_assert_cmpint(g_stat(path, &b), ==, 0);
+    g_unlink(path);
+    g_clear_pointer(&queue_written, g_free);
+    g_free(path);
+}
+
+/* Rohdaten samt Nullbytes über die Pipe; Fingerabdrücke ohne Zwischendatei */
+static void test_capture_bytes(void)
+{
+    char *argv[] = {"sh", "-c", "printf 'a\\000b'; exit 3", NULL};
+    GByteArray *data = NULL;
+    g_assert_cmpint(run_capture_bytes(argv, &data, false), ==, 3);
+    g_assert_nonnull(data);
+    g_assert_cmpuint(data->len, ==, 3);
+    g_assert_cmpint(data->data[0], ==, 'a');
+    g_assert_cmpint(data->data[1], ==, 0);
+    g_assert_cmpint(data->data[2], ==, 'b');
+    g_byte_array_unref(data);
+
+    char *ffmpeg = g_find_program_in_path("ffmpeg");
+    g_free(ffmpeg);
+    char *make[] = {"ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=40,volume=0.5", "-f", "lavfi", "-i",
+                    "anoisesrc=d=40:a=0.3", "-filter_complex", "[0:a][1:a]amix=inputs=2",
+                    "-c:a", "pcm_s16le", "ton.wav", NULL};
+    if (!ffmpeg || !md_app_dir() || run_capture(make, NULL, NULL) != 0) {
+        g_test_skip("ffmpeg oder md_init fehlt");
+        return;
+    }
+    GArray *print = recap_print("ton.wav", false);
+    g_assert_nonnull(print);
+    g_assert_cmpuint(print->len, >=, 16);
+    g_array_unref(print);
+    print = intro_fingerprint("ton.wav", PART_INTRO);
+    g_assert_nonnull(print);
+    g_assert_cmpuint(print->len, >, 0);
+    g_array_unref(print);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -684,6 +819,12 @@ int main(int argc, char **argv)
 #ifndef G_OS_WIN32
     g_test_add_func("/autostart/eintrag", test_autostart);
     g_test_add_func("/daten/umzug", test_data_dir);
+    /* nach /daten/umzug: brauchen den Datenordner */
+    g_test_add_func("/schreiben/protokoll-gepuffert", test_log_buffered);
+    g_test_add_func("/schreiben/nur-bei-aenderung", test_write_if_changed);
+    g_test_add_func("/schreiben/warteschlange-unveraendert", test_queue_unchanged);
+    g_test_add_func("/schreiben/ohne-zwischendatei", test_capture_bytes);
+    g_test_add_func("/suche/alter-zwischenspeicher", test_stale_cache);
 #endif
     GThread *server = server_start();
     int result = g_test_run();

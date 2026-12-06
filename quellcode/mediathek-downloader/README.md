@@ -64,6 +64,12 @@ das Update unter Linux auch über `sudo apt upgrade`.
   alles auf einmal. Das Feld oben filtert die geladenen Titel nach Namen, das Menü daneben nach
   Sprache der Tonspur. Enter im Feld sucht in allen Mediatheken, auch nach älteren Titeln, und
   nimmt die Treffer in die Vorschau auf. Fehlt die Seite eines Titels, kommt das Bild als Standbild aus dem Video.
+  Beim Start steht sofort die Liste vom letzten Mal („Stand: …“); das Programm frischt sie im
+  Hintergrund auf und arbeitet die neue Liste ein, ohne Auswahl, offene Titel oder die Ansicht zu
+  verlieren. Solange die alte Liste steht, holt ein Titel beim Öffnen oder Anhaken seine Folgen
+  sofort frisch – vor der Auffrischung im Hintergrund. Gibt es ihn nicht mehr, verschwindet er
+  mit einem Hinweis, ebenso gewählte Folgen, die nicht mehr in der Mediathek sind. Die Anfragen an
+  MediathekViewWeb laufen zu sechst gleichzeitig.
 - **Kategorien** – Knöpfe über den Kacheln filtern nach Genres wie Komödie, Drama, Krimi oder
   Thriller, dazu die Wahl zwischen Filmen und Serien. Ein Titel kann in mehreren Kategorien stehen,
   darum ist die Summe größer als die Zahl der Titel. Die Kategorien stammen von der Mediathek und
@@ -240,8 +246,8 @@ das Update unter Linux auch über `sudo apt upgrade`.
 - **Zwischenspeicher** – Titelbilder, Kategorien, FSK und IMDb-Zuordnung bleiben dauerhaft liegen
   und werden nicht neu geladen; verkleinerte Titelbilder hält das Programm zusätzlich im Speicher,
   und hat ein Titel kein Bild, fragt es erst nach sieben Tagen wieder nach. Die Film- und
-  Folgenlisten der Vorschau gelten sechs Stunden; der
-  Knopf „Vorschau neu laden“ holt sie sofort frisch. Jede Anfrage an eine Mediathek oder an IMDb
+  Folgenlisten der Vorschau gelten sechs Stunden und bleiben 30 Tage für den schnellen Start
+  liegen; der Knopf „Vorschau neu laden“ holt sie sofort frisch, ohne dass die Auswahl verloren geht. Jede Anfrage an eine Mediathek oder an IMDb
   geht nur einmal raus: Fragen zwei Teile des Programms gleichzeitig dasselbe, wartet der zweite auf
   die Antwort des ersten, und was gerade fehlgeschlagen ist, wird zehn Minuten nicht wiederholt.
   Gespeicherte Trefferlisten der Suche löscht das Programm beim Start nach zwei Tagen. Das
@@ -256,6 +262,14 @@ das Update unter Linux auch über `sudo apt upgrade`.
   `%LOCALAPPDATA%\mediathek-downloader\datenordner`). Wer bis 2.2 einen
   eigenen Ordner für den Zwischenspeicher hatte, bekommt dort beim ersten Start den Datenordner;
   aus dem alten Ordner ziehen nur die Dateien des Zwischenspeichers mit.
+- **Schreibzugriffe** – Das Programm schont SSDs: Protokollzeilen sammelt es im Speicher und schreibt
+  sie höchstens alle 15 Sekunden, sofort bei einem fehlgeschlagenen Auftrag, beim Öffnen des
+  Protokolls, beim Beenden und bei einem Absturz. Einstellungen, Warteschlange, Zwischenspeicher
+  und Sehzeit werden nur neu geschrieben, wenn sich ihr Inhalt ändert; Werte, die beim Ziehen oder
+  Tippen schnell wechseln, erst nach einer Sekunde Ruhe. Den Wiedergabestand sichert es während
+  der Wiedergabe alle 30 Sekunden, sofort beim Verlassen eines Videos. Die IMDb-Datendateien
+  werden beim Laden gleich entpackt, Ton und Bild für die Erkennung von Rückblicken und Intros
+  kommen ohne Zwischendatei von ffmpeg.
 
 ## Wo die Dateien landen
 

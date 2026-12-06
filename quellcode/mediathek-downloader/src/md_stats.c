@@ -27,6 +27,7 @@ typedef struct {
 } Row;
 
 static GHashTable *rows;        /* "Tag\tStunde\tF|S\tName" -> Row* */
+static bool dirty;              /* seit dem letzten Speichern geändert */
 
 static void row_free(gpointer data)
 {
@@ -65,6 +66,7 @@ bool md_stats_load(void)
     char *path = stats_path(), *text = NULL;
     bool found = g_file_get_contents(path, &text, NULL, NULL);
     g_free(path);
+    dirty = !found;                     /* die Datei soll es danach geben */
     if (!found) return false;
     char **lines = g_strsplit(text, "\n", -1);
     for (int i = 0; lines[i]; i++) {
@@ -90,12 +92,14 @@ void md_stats_reset(void)
 {
     if (rows) g_hash_table_remove_all(rows);
     else rows = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, row_free);
+    dirty = true;
     md_stats_save();
 }
 
+/* nur bei Änderungen: der Player meldet den Stand auch, wenn nichts dazukam */
 void md_stats_save(void)
 {
-    if (!rows) return;
+    if (!rows || !dirty) return;
     GString *out = g_string_new(NULL);
     GHashTableIter iter;
     gpointer value;
@@ -111,7 +115,7 @@ void md_stats_save(void)
         g_free(escaped);
     }
     char *path = stats_path();
-    g_file_set_contents(path, out->str, (gssize)out->len, NULL);
+    if (g_file_set_contents(path, out->str, (gssize)out->len, NULL)) dirty = false;
     g_free(path);
     g_string_free(out, TRUE);
 }
@@ -128,6 +132,7 @@ void md_stats_add(const char *name, bool film, gint64 when, double seconds, int 
     r->seconds += MAX(seconds, 0);
     r->starts += starts;
     r->finished += finished;
+    dirty |= seconds > 0 || starts || finished;
     g_free(day);
     g_date_time_unref(t);
 }

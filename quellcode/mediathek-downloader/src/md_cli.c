@@ -1,14 +1,8 @@
 /*
  * Mediathek Downloader – Terminal-Version
  * =======================================
- * Sucht in den Mediatheken und lädt die gewählten Treffer herunter. Gut für lange
- * Läufe per SSH oder in einer tmux-Sitzung.
- *
- * Aufruf:
- *     mediathek-downloader-cli [Optionen] SUCHBEGRIFF
- *
- * Ohne --laden zeigt das Programm nur die nummerierte Trefferliste. Strg+C pausiert:
- * Die .part-Dateien bleiben, derselbe Befehl macht dort weiter.
+ * Sucht in den Mediatheken und lädt die gewählten Treffer herunter (Engine: md_core.c).
+ * Ohne --laden nur die nummerierte Trefferliste. Strg+C pausiert, die .part-Dateien bleiben.
  *
  * Exit-Codes: 0 = Erfolg, 1 = Fehler bei mindestens einem Auftrag, 2 = Aufruffehler,
  * 130 = abgebrochen.

@@ -1,28 +1,17 @@
 /*
  * Mediathek Downloader – grafische Oberfläche (GTK 3)
  * ===================================================
- * Aufbau und Optik wie beim AV1-Converter. Fünf Seiten, oben umschaltbar:
- *   Vorschau       Filme und Serien als Kacheln mit Bild; Häkchen sammeln eine Auswahl, die
- *                  Detailansicht zeigt Serie -> Staffel -> Folge mit dem Stand jeder Folge
- *   Meine Videos   oben die neuen Folgen schon geladener Serien seit dem letzten Download,
- *                  darunter alles Geladene als Kacheln, Serien mit Staffeln und Folgen;
- *                  abgespielt wird im eingebauten Player (md_player.c), der sich den Stand
- *                  jeder Datei merkt
- *   Warteschlange  Downloads mit Pause, Fortsetzen und Tempolimit
- *   Statistik      Sehzeit, Downloads und Platz
- *   Einstellungen  Speicherort, Qualität, AV1
+ * Seiten im GtkStack: Vorschau, Meine Videos, Warteschlange, Statistik, Einstellungen, dazu
+ * der Player (md_player.c).
  *
- * Die Startliste läuft in einem eigenen Thread, das Ergebnis kommt über g_idle_add() in den
- * GTK-Hauptthread. Die Warteschlange arbeitet in der Engine (md_core.c); ein Timer holt alle
- * 500 ms den Stand ab. Der gesamte Zustand der Oberfläche liegt in der Struktur "ui".
+ * Arbeit im Hintergrund (Startliste, Suche, Bilder …) läuft in eigenen Threads, die Ergebnisse
+ * kommen über g_idle_add() in den GTK-Hauptthread. Die Warteschlange arbeitet in der Engine
+ * (md_core.c); ein Timer holt alle TICK_MS den Stand ab. Der gesamte Zustand der Oberfläche
+ * liegt in der Struktur "ui".
  *
  * Aufbau dieser Datei: kleine Helfer – Einstellungen – Trefferbaum – Spurenauswahl –
- * Seite Vorschau – Neue Folgen – Seite Warteschlange – Seite Meine Videos –
- * Seite Einstellungen –
- * Fenster, Menü, Programmstart
- *
- * Aufruf:
- *     mediathek-downloader
+ * Seite Vorschau – Neue Folgen – Seite Warteschlange – Seite Meine Videos (samt Statistik und
+ * Speicherort prüfen) – Seite Einstellungen – Fenster, Menü, Programmstart
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -66,7 +55,7 @@
 #define FOOTER_NEWS 1
 #define FOOTER_COUNT 2
 #define NO_GENRE "Ohne Kategorie"
-#define MD_SOURCE_ALL_1_4 7     /* so stand "Alle" früher in den Einstellungen */
+#define MD_SOURCE_ALL_1_4 7     /* alte Werte für "Alle" in der Einstellungsdatei */
 #define MD_SOURCE_ALL_1_5 511
 #define MD_SOURCE_ALL_1_6 1023
 #define MD_SOURCE_ALL_1_8 131071
@@ -144,6 +133,7 @@ typedef struct {
     bool complete;              /* alle Folgen da (die Startliste enthält nur neue) */
     bool has_news;              /* Serie: neue Folgen seit dem letzten Download */
     bool loading, select_after_load, cover_requested;
+    bool gone;                  /* nicht mehr in der Mediathek (gezielte Abfrage fand nichts) */
     GdkPixbuf *cover;
     char **genres;              /* Kategorien; NULL = noch nicht bekannt */
     char **imdb_genres;         /* von IMDb, warten auf die der Seite */
@@ -194,7 +184,9 @@ typedef struct {
 typedef struct {
     int min_minutes;
     bool hide_variants;
+    bool merge;                 /* in die angezeigte Vorschau einarbeiten, nicht ersetzen */
     MdCache cache;
+    gint64 stale_since;         /* > 0: Liste ganz oder teils vom Stand dieser Zeit */
     char *dir, *error;
     GPtrArray *items;           /* Item* */
 } PreviewJob;
@@ -209,9 +201,9 @@ typedef struct {
 
 /* alle Folgen einer Serie im Hintergrund */
 typedef struct {
-    char *key, *topic, *dir, *error;
+    char *key, *topic, *dir, *error;   /* topic: bei Filmen der Titel */
     int min_minutes;
-    bool hide_variants;
+    bool hide_variants, is_film;
     MdCache cache;
     GPtrArray *items;           /* Item* */
 } SeriesJob;
@@ -334,6 +326,10 @@ typedef struct {
     GQueue *cover_order;        /* Seiten in der Reihenfolge des Ladens, für COVER_CACHE_MAX */
     int film_limit, series_limit, series_loading;
     bool preview_busy, preview_refreshed;
+    bool preview_updating;      /* angezeigte Liste wird im Hintergrund aufgefrischt */
+    gint64 preview_stale_since; /* > 0: die angezeigte Liste ist vom Stand dieser Zeit */
+    char *preview_update_error; /* Auffrischen ging nicht */
+    GtkWidget *preview_scrolled;
     char *searching;            /* Begriff der laufenden Suche, NULL = keine */
     char *searched, *search_result;     /* letzter Suchbegriff (klein) und was sie fand */
     GtkWidget *search_hint;
@@ -394,6 +390,9 @@ static UiState ui;
 static void rebuild_results(void);
 static void rebuild_tree(ResultTree *tree);
 static void rebuild_preview(void);
+static void update_preview_note(void);
+static void update_preview_spinner(void);
+static void start_preview_load(MdCache cache);
 static int compare_newest(gconstpointer a, gconstpointer b);
 static void update_language_choices(void);
 static void start_news_load(void);
@@ -860,8 +859,8 @@ static void settings_load(void)
         g_free(c->dir);
         c->dir = g_build_filename(videos ? videos : g_get_home_dir(), "Mediathek", NULL);
     }
-    /* Bis 2.2 gab es einen eigenen Ordner für den Zwischenspeicher. War einer gewählt, wird er
-     * zum Ordner für alle Programmdaten; der Zwischenspeicher zieht dort in den Unterordner. */
+    /* alte Einstellung "Cacheordner" (eigener Ordner des Zwischenspeichers): Er wird zum Ordner
+     * für alle Programmdaten, der Zwischenspeicher zieht dort in den Unterordner. */
     char *cache_dir = g_key_file_get_string(file, SETTINGS_GROUP, "Cacheordner", NULL);
     if (cache_dir && *cache_dir && !g_str_has_suffix(cache_dir, G_DIR_SEPARATOR_S "bilder")) {
         char *error = NULL;
@@ -924,9 +923,14 @@ static void settings_load(void)
     g_key_file_free(file);
 }
 
-/* Einstellungen speichern (nach jeder Änderung) */
+static guint settings_save_id;           /* geplantes settings_save_later */
+
+/* Einstellungen speichern (nach jeder Änderung). Die Datei wird nur neu geschrieben, wenn sich
+ * ihr Inhalt ändert. */
 static void settings_save(void)
 {
+    if (settings_save_id) g_source_remove(settings_save_id);
+    settings_save_id = 0;
     const Config *c = &ui.cfg;
     GKeyFile *file = g_key_file_new();
     g_key_file_set_string(file, SETTINGS_GROUP, "Speicherort", c->dir);
@@ -965,29 +969,42 @@ static void settings_save(void)
     g_key_file_set_boolean(file, SETTINGS_GROUP, "UmwandlungAngehalten", c->hold_conversions);
     if (c->update_skip)
         g_key_file_set_string(file, SETTINGS_GROUP, "UpdateUebersprungen", c->update_skip);
-    char *path = settings_path();
-    if (!g_key_file_save_to_file(file, path, NULL)) md_log("Einstellungen nicht gespeichert");
+    char *path = settings_path(), *text = g_key_file_to_data(file, NULL, NULL), *old = NULL;
+    if (!g_file_get_contents(path, &old, NULL, NULL) || g_strcmp0(old, text)) {
+        if (!g_file_set_contents(path, text, -1, NULL)) md_log("Einstellungen nicht gespeichert");
+    }
+    g_free(old);
+    g_free(text);
     g_free(path);
     g_key_file_free(file);
 }
 
-/* Lautstärke erst speichern, wenn sie eine Sekunde ruht: beim Ziehen am Regler oder Halten der
- * Pfeiltaste kommen viele Werte kurz hintereinander */
-static guint volume_save_id;
-
-static gboolean save_volume(gpointer data)
+static gboolean on_settings_save_timer(gpointer data)
 {
     (void)data;
-    volume_save_id = 0;
+    settings_save_id = 0;
     settings_save();
     return G_SOURCE_REMOVE;
+}
+
+/* Erst speichern, wenn eine Sekunde nichts mehr kommt: beim Ziehen am Lautstärkeregler, Halten
+ * einer Pfeiltaste oder Tippen in ein Zahlenfeld kommen viele Werte kurz hintereinander. Vor dem
+ * Beenden schreibt settings_save_pending, was noch aussteht. */
+static void settings_save_later(void)
+{
+    if (settings_save_id) g_source_remove(settings_save_id);
+    settings_save_id = g_timeout_add_seconds(1, on_settings_save_timer, NULL);
+}
+
+static void settings_save_pending(void)
+{
+    if (settings_save_id) settings_save();
 }
 
 static void on_player_volume(double volume)
 {
     ui.cfg.volume = volume;
-    if (volume_save_id) g_source_remove(volume_save_id);
-    volume_save_id = g_timeout_add_seconds(1, save_volume, NULL);
+    settings_save_later();
 }
 
 /* Tempolimit, Parallelität und Suchfilter an die Engine geben */
@@ -1847,7 +1864,6 @@ static void on_source_toggled(GtkToggleButton *b, gpointer d)
     rebuild_preview();
 }
 
-/* Zeile "Mediathek: ZDF ARD 3sat Alle" */
 /* Knöpfe der Mediatheken; brechen in schmalen Fenstern um */
 static GtkWidget *build_source_bar(void)
 {
@@ -2248,6 +2264,37 @@ static void update_tiles(void)
     for (guint i = 0; ui.preview && i < ui.preview->len; i++) update_tile(ui.preview->pdata[i]);
 }
 
+/* Schlüssel (md_title_key) der gewählten Folgen */
+static GHashTable *group_selected_keys(const Group *group)
+{
+    GHashTable *keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (guint s = 0; s < group->seasons->len; s++) {
+        const Season *season = group->seasons->pdata[s];
+        for (guint i = 0; i < season->items->len; i++) {
+            const Item *item = season->items->pdata[i];
+            if (item->selected && item->key) g_hash_table_add(keys, g_strdup(item->key));
+        }
+    }
+    return keys;
+}
+
+/* Folgen mit diesen Schlüsseln wieder wählen -> wie viele es nicht mehr gibt */
+static int group_restore_selection(Group *group, GHashTable *keys)
+{
+    guint found = 0;
+    for (guint s = 0; s < group->seasons->len; s++) {
+        Season *season = group->seasons->pdata[s];
+        for (guint i = 0; i < season->items->len; i++) {
+            Item *item = season->items->pdata[i];
+            if (item->key && g_hash_table_contains(keys, item->key) && item_open(item)) {
+                item->selected = true;
+                found++;
+            }
+        }
+    }
+    return (int)(g_hash_table_size(keys) - MIN(found, g_hash_table_size(keys)));
+}
+
 /* Alle Folgen einer Serie im Hintergrund holen */
 static gboolean on_series_done(gpointer data)
 {
@@ -2257,8 +2304,11 @@ static gboolean on_series_done(gpointer data)
     if (group) {
         group->loading = false;
         if (job->items) {
+            /* Gewähltes aus der alten Liste bleibt gewählt, wenn es die Folge noch gibt */
+            GHashTable *chosen = group_selected_keys(group);
             GPtrArray *found = group_items(job->items);
             g_ptr_array_set_free_func(job->items, NULL);    /* gehören jetzt den Staffeln */
+            bool present = false;
             for (guint i = 0; i < found->len; i++) {
                 Group *fresh = found->pdata[i];
                 if (strcmp(fresh->key, group->key)) continue;
@@ -2267,8 +2317,29 @@ static gboolean on_series_done(gpointer data)
                 fresh->seasons = old;
                 group->source |= fresh->source;     /* Folgen auch aus anderen Mediatheken */
                 group->complete = true;
+                present = true;
             }
             g_ptr_array_free(found, TRUE);
+            if (!present) {
+                /* die Mediathek hat den Titel nicht mehr: aus der Vorschau nehmen */
+                g_ptr_array_set_size(group->seasons, 0);
+                group->complete = group->gone = true;
+                group->select_after_load = false;
+                char *text = g_strdup_printf("„%s“ ist nicht mehr in der Mediathek.", group->name);
+                show_info_bar(GTK_MESSAGE_WARNING, text);
+                g_free(text);
+            } else {
+                int missing = group_restore_selection(group, chosen);
+                if (missing) {
+                    char *text = g_strdup_printf("%d gewählte %s von „%s“ %s nicht mehr in der "
+                                                 "Mediathek.", missing,
+                                                 missing == 1 ? "Folge" : "Folgen", group->name,
+                                                 missing == 1 ? "ist" : "sind");
+                    show_info_bar(GTK_MESSAGE_WARNING, text);
+                    g_free(text);
+                }
+            }
+            g_hash_table_destroy(chosen);
         }
         if (group->complete && group->select_after_load) group_select(group, true);
         group->select_after_load = false;
@@ -2277,6 +2348,8 @@ static gboolean on_series_done(gpointer data)
     if (group && group == ui.detail_group) {
         gtk_widget_hide(ui.detail_note);
         rebuild_tree(&ui.detail_tree);
+    } else if (group && group->gone) {
+        rebuild_preview();
     } else {
         update_checks();
     }
@@ -2296,15 +2369,17 @@ static gpointer series_thread(gpointer data)
     SeriesJob *job = data;
     MdQuery query = {.text = job->topic, .kind = MD_KIND_ALL, .sources = MD_SOURCE_ALL,
                      .min_minutes = job->min_minutes,
-                     .hide_variants = job->hide_variants, .cache = job->cache};
+                     .hide_variants = job->hide_variants, .cache = job->cache, .urgent = true};
     GPtrArray *titles = md_search(&query, NULL, NULL, &job->error);
     if (titles) {
         /* die Suche findet das Wort auch in fremden Sendungen; die Schreibweise des Namens
          * unterscheidet sich zwischen den Mediatheken manchmal */
         char *topic = g_utf8_casefold(job->topic, -1);
         for (guint i = titles->len; i-- > 0;) {
-            char *other = g_utf8_casefold(((MdTitle *)titles->pdata[i])->topic, -1);
-            if (strcmp(other, topic)) g_ptr_array_remove_index(titles, i);
+            const MdTitle *t = titles->pdata[i];
+            char *other = g_utf8_casefold(job->is_film ? t->name : t->topic, -1);
+            if (strcmp(other, topic) || t->is_film != job->is_film)
+                g_ptr_array_remove_index(titles, i);
             g_free(other);
         }
         g_free(topic);
@@ -2323,6 +2398,7 @@ static void load_series(Group *group)
     SeriesJob *job = g_new0(SeriesJob, 1);
     job->key = g_strdup(group->key);
     job->topic = g_strdup(group->name);
+    job->is_film = group->is_film;
     job->dir = g_strdup(ui.cfg.dir);
     job->min_minutes = ui.cfg.min_minutes;
     job->hide_variants = !ui.cfg.show_signed;
@@ -2474,7 +2550,8 @@ static void open_detail(Group *group)
     gtk_box_pack_start(GTK_BOX(top), info, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(box), top, FALSE, FALSE, 0);
 
-    ui.detail_note = new_label("Alle Folgen werden geladen …", "dim-label");
+    ui.detail_note = new_label(group->is_film ? "Wird in der Mediathek nachgesehen …"
+                                              : "Alle Folgen werden geladen …", "dim-label");
     gtk_widget_set_no_show_all(ui.detail_note, TRUE);
     gtk_box_pack_start(GTK_BOX(box), ui.detail_note, FALSE, FALSE, 0);
 
@@ -2641,10 +2718,7 @@ static gboolean on_search_done(gpointer data)
 {
     SearchJob *job = data;
     g_clear_pointer(&ui.searching, g_free);
-    if (!ui.preview_busy) {
-        gtk_spinner_stop(GTK_SPINNER(ui.preview_spinner));
-        gtk_widget_hide(ui.preview_spinner);
-    }
+    update_preview_spinner();
     char *lower = g_utf8_strdown(job->text, -1);
     g_free(ui.searched);
     ui.searched = lower;
@@ -2698,7 +2772,7 @@ static gpointer search_thread(gpointer data)
     SearchJob *job = data;
     MdQuery query = {.text = job->text, .kind = MD_KIND_ALL, .sources = MD_SOURCE_ALL,
                      .min_minutes = job->min_minutes, .hide_variants = job->hide_variants,
-                     .cache = MD_CACHE_USE};
+                     .cache = MD_CACHE_USE, .urgent = true};
     GPtrArray *titles = md_search(&query, NULL, &job->truncated, &job->error);
     if (titles) {
         job->items = g_ptr_array_new_with_free_func(item_free);
@@ -2723,8 +2797,7 @@ static void on_preview_search_activate(GtkEntry *entry, gpointer d)
     job->dir = g_strdup(ui.cfg.dir);
     job->min_minutes = ui.cfg.min_minutes;
     job->hide_variants = !ui.cfg.show_signed;
-    gtk_widget_show(ui.preview_spinner);
-    gtk_spinner_start(GTK_SPINNER(ui.preview_spinner));
+    update_preview_spinner();
     rebuild_preview();
     g_thread_unref(g_thread_new("suche", search_thread, job));
 }
@@ -2732,7 +2805,7 @@ static void on_preview_search_activate(GtkEntry *entry, gpointer d)
 static bool tile_matches(const Group *group, const char *filter)
 {
     int kind = gtk_combo_box_get_active(GTK_COMBO_BOX(ui.preview_kind));
-    if (!(group->source & ui.cfg.sources)) return false;
+    if (group->gone || !(group->source & ui.cfg.sources)) return false;
     if (kind == MD_KIND_FILMS && !group->is_film) return false;
     if (kind == MD_KIND_SERIES && group->is_film) return false;
     if (ui.active_genre && !group_has_genre(group, ui.active_genre)) return false;
@@ -2880,14 +2953,7 @@ static void update_genre_chips(void)
     g_list_free(names);
     g_hash_table_destroy(counts);
     sync_genre_chips();
-    if (!ui.preview_busy) {
-        char *note = ui.genre_pending
-                     ? g_strdup_printf("Kategorien werden ermittelt, noch %d Abfragen …",
-                                       ui.genre_pending)
-                     : g_strdup("");
-        set_label_text(ui.preview_note, note);
-        g_free(note);
-    }
+    update_preview_note();
 }
 
 /* Timer: neue Kategorien zeigen */
@@ -2961,14 +3027,180 @@ static int compare_newest(gconstpointer a, gconstpointer b)
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
+/* Zeile über der Vorschau: Laden, Stand einer alten Liste, Kategorien */
+static void update_preview_note(void)
+{
+    char *note = NULL;
+    if (ui.preview_busy) {
+        note = g_strdup("Neue Filme und Serien werden geladen …");
+    } else if (ui.preview_stale_since) {
+        GDateTime *then = g_date_time_new_from_unix_local(ui.preview_stale_since);
+        GDateTime *now = g_date_time_new_now_local();
+        bool today = g_date_time_get_year(then) == g_date_time_get_year(now) &&
+                     g_date_time_get_day_of_year(then) == g_date_time_get_day_of_year(now);
+        char *when = g_date_time_format(then, today ? "heute, %H:%M" : "%d.%m., %H:%M");
+        note = ui.preview_update_error
+               ? g_strdup_printf("Stand: %s – Aktualisieren ging nicht: %s", when,
+                                 ui.preview_update_error)
+               : g_strdup_printf("Stand: %s – wird aktualisiert …", when);
+        g_free(when);
+        g_date_time_unref(then);
+        g_date_time_unref(now);
+    } else if (ui.preview_update_error) {
+        note = g_strdup_printf("Aktualisieren ging nicht: %s", ui.preview_update_error);
+    } else if (ui.genre_pending) {
+        note = g_strdup_printf("Kategorien werden ermittelt, noch %d Abfragen …",
+                               ui.genre_pending);
+    }
+    set_label_text(ui.preview_note, note ? note : "");
+    g_free(note);
+}
+
+static void update_preview_spinner(void)
+{
+    bool busy = ui.preview_busy || ui.preview_updating || ui.searching;
+    gtk_widget_set_visible(ui.preview_spinner, busy);
+    if (busy) gtk_spinner_start(GTK_SPINNER(ui.preview_spinner));
+    else gtk_spinner_stop(GTK_SPINNER(ui.preview_spinner));
+}
+
+static bool group_has_selection(const Group *group)
+{
+    Counts c = {0};
+    counts_add_group(&c, group);
+    return c.selected > 0;
+}
+
+/* Gruppe beim Einarbeiten einer neuen Liste behalten, wie sie ist: Sie wird gerade geladen,
+ * ist offen oder hat Gewähltes */
+static bool group_in_use(const Group *group)
+{
+    return group->loading || group == ui.detail_group || group_has_selection(group);
+}
+
+/* Bild, Kategorien und Bewertung, die schon geladen sind, an die neue Gruppe geben */
+static void group_take_extras(Group *to, Group *from)
+{
+#define SWAP_FIELD(f)                                                                          \
+    do {                                                                                       \
+        __typeof__(to->f) tmp = to->f;                                                         \
+        to->f = from->f;                                                                       \
+        from->f = tmp;                                                                         \
+    } while (0)
+    SWAP_FIELD(cover);
+    SWAP_FIELD(cover_path);
+    SWAP_FIELD(genres);
+    SWAP_FIELD(imdb_genres);
+    SWAP_FIELD(fsk);
+    SWAP_FIELD(imdb);
+    SWAP_FIELD(imdb_state);
+    SWAP_FIELD(cover_requested);
+    SWAP_FIELD(found_by);
+#undef SWAP_FIELD
+    to->expanded = from->expanded;
+}
+
+static gboolean restore_preview_scroll(gpointer data)
+{
+    double *value = data;
+    if (ui.preview_scrolled) {
+        GtkAdjustment *adj =
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(ui.preview_scrolled));
+        gtk_adjustment_set_value(adj, *value);
+    }
+    g_free(value);
+    return G_SOURCE_REMOVE;
+}
+
+/* Neue Liste in die angezeigte einarbeiten: Gleiche Titel bekommen die neuen Folgen, behalten
+ * aber Bild, Kategorien und Bewertung; was gewählt, offen oder schon ganz geladen ist, bleibt
+ * unverändert; Titel, die es nicht mehr gibt, gehen. Ansicht und Auswahl bleiben stehen. */
+static void merge_preview(GPtrArray *items)
+{
+    close_hover();
+    GPtrArray *fresh = group_items(items);
+    g_ptr_array_set_free_func(items, NULL);         /* gehören jetzt den Staffeln */
+    g_ptr_array_set_free_func(fresh, NULL);
+    GPtrArray *merged = g_ptr_array_new_with_free_func(group_free);
+    GPtrArray *added = g_ptr_array_new();     /* neu in der Vorschau: Kategorien erfragen */
+    GHashTable *kept = g_hash_table_new(NULL, NULL);
+    for (guint i = 0; i < fresh->len; i++) {
+        Group *group = fresh->pdata[i];
+        Group *old = g_hash_table_lookup(ui.preview_index, group->key);
+        if (old && g_hash_table_contains(kept, old)) {
+            group_free(group);
+            continue;
+        }
+        if (old && group_in_use(old)) {
+            old->source |= group->source;
+            old->newest = MAX(old->newest, group->newest);
+            old->gone = false;
+            group_free(group);
+            group = old;
+            g_hash_table_add(kept, old);
+        } else {
+            group->complete = group->is_film;
+            if (old) group_take_extras(group, old);
+            else g_ptr_array_add(added, group);
+        }
+        g_ptr_array_add(merged, group);
+    }
+    GHashTable *listed = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; i < merged->len; i++)
+        g_hash_table_add(listed, ((Group *)merged->pdata[i])->key);
+    g_ptr_array_set_free_func(ui.preview, NULL);
+    for (guint i = 0; i < ui.preview->len; i++) {
+        Group *old = ui.preview->pdata[i];
+        if (g_hash_table_contains(kept, old)) continue;
+        /* Treffer der freien Suche und Benutztes bleiben, auch wenn die Liste sie nicht hat */
+        if ((old->found_by || group_in_use(old)) && !old->gone &&
+            !g_hash_table_contains(listed, old->key))
+            g_ptr_array_add(merged, old);
+        else
+            group_free(old);
+    }
+    g_hash_table_destroy(listed);
+    g_ptr_array_free(ui.preview, TRUE);
+    g_ptr_array_free(fresh, TRUE);
+    g_hash_table_destroy(kept);
+    ui.preview = merged;
+    g_ptr_array_sort(ui.preview, compare_newest);
+    g_hash_table_destroy(ui.preview_index);
+    ui.preview_index = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; i < ui.preview->len; i++) {
+        Group *group = ui.preview->pdata[i];
+        g_hash_table_insert(ui.preview_index, group->key, group);
+    }
+    update_language_choices();
+    double *scroll = g_new(double, 1);
+    *scroll = ui.preview_scrolled
+              ? gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(
+                    GTK_SCROLLED_WINDOW(ui.preview_scrolled)))
+              : 0;
+    rebuild_preview();
+    /* erst nach dem Anordnen der neuen Kacheln zurückscrollen */
+    g_idle_add_full(G_PRIORITY_LOW, restore_preview_scroll, scroll, NULL);
+    for (guint i = 0; i < added->len; i++) request_group_genres(added->pdata[i]);
+    g_ptr_array_free(added, TRUE);
+    ui.genres_dirty = true;
+    rebuild_videos(true);
+}
+
 /* Startliste übernehmen */
 static gboolean on_preview_done(gpointer data)
 {
     PreviewJob *job = data;
-    ui.preview_busy = false;
-    gtk_spinner_stop(GTK_SPINNER(ui.preview_spinner));
-    gtk_widget_hide(ui.preview_spinner);
-    if (job->items) {
+    if (job->merge) ui.preview_updating = false;
+    else ui.preview_busy = false;
+    bool loaded = job->items != NULL;
+    if (job->items && job->merge && ui.preview) {
+        ui.preview_stale_since = job->stale_since;
+        g_clear_pointer(&ui.preview_update_error, g_free);
+        merge_preview(job->items);
+        g_ptr_array_free(job->items, TRUE);
+    } else if (job->items) {
+        ui.preview_stale_since = job->stale_since;
+        g_clear_pointer(&ui.preview_update_error, g_free);
         close_hover();
         if (ui.preview_index) g_hash_table_destroy(ui.preview_index);
         if (ui.preview) g_ptr_array_free(ui.preview, TRUE);
@@ -2980,78 +3212,110 @@ static gboolean on_preview_done(gpointer data)
         ui.preview_index = g_hash_table_new(g_str_hash, g_str_equal);
         for (guint i = 0; i < ui.preview->len; i++) {
             Group *group = ui.preview->pdata[i];
-            group->complete = group->is_film;
+            /* Bei einer alten Liste holt jeder Titel seine Folgen frisch, bevor man ihn
+             * wählt oder ansieht – auch ein Film: Seine Adresse kann sich geändert haben. */
+            group->complete = group->is_film && !job->stale_since;
             g_hash_table_insert(ui.preview_index, group->key, group);
         }
         ui.film_limit = ui.series_limit = PREVIEW_TILES_BATCH;
-        set_label_text(ui.preview_note, "");
         rebuild_preview();
         g_ptr_array_free(job->items, TRUE);
         request_all_genres();
         rebuild_videos(true);           /* Titelbilder der Mediathek */
         start_news_load();
+    } else if (job->merge) {
+        g_free(ui.preview_update_error);
+        ui.preview_update_error = g_strdup(job->error ? job->error : "keine Antwort");
     } else {
+        update_preview_spinner();
         set_label_text(ui.preview_note, job->error ? job->error : "Keine Vorschau verfügbar.");
+        g_free(job->dir);
+        g_free(job->error);
+        g_free(job);
+        return G_SOURCE_REMOVE;
     }
     g_free(job->dir);
     g_free(job->error);
     g_free(job);
+    /* Die Liste vom letzten Mal steht; jetzt im Hintergrund auffrischen, was abgelaufen ist */
+    if (loaded && ui.preview_stale_since) start_preview_load(MD_CACHE_USE);
+    update_preview_spinner();
+    update_preview_note();
     return G_SOURCE_REMOVE;
+}
+
+/* Filme und Serien gleichzeitig: Die Anfragen teilen sich die Plätze in md_search */
+typedef struct {
+    PreviewJob *job;
+    GPtrArray *titles;          /* MdTitle*, NULL = Fehler */
+    char *error;
+    gint64 stale_since;
+} PreviewPart;
+
+static gpointer preview_films_thread(gpointer data)
+{
+    PreviewPart *part = data;
+    MdQuery films = {.text = "", .kind = MD_KIND_FILMS, .hide_variants = part->job->hide_variants,
+                     .min_minutes = MAX(part->job->min_minutes, PREVIEW_FILM_MIN_MINUTES),
+                     .sources = MD_SOURCE_ALL, .cache = part->job->cache,
+                     .stale_since = &part->stale_since};
+    part->titles = md_search(&films, NULL, NULL, &part->error);
+    return NULL;
 }
 
 static gpointer preview_thread(gpointer data)
 {
     PreviewJob *job = data;
-    MdQuery films = {.text = "", .kind = MD_KIND_FILMS, .hide_variants = job->hide_variants,
-                     .min_minutes = MAX(job->min_minutes, PREVIEW_FILM_MIN_MINUTES),
-                     .sources = MD_SOURCE_ALL, .cache = job->cache};
+    PreviewPart films = {job, NULL, NULL, 0};
+    GThread *films_thread = g_thread_new("vorschau-filme", preview_films_thread, &films);
+    gint64 series_stale = 0;
     MdQuery series = {.text = "", .kind = MD_KIND_SERIES, .hide_variants = job->hide_variants,
                       .min_minutes = job->min_minutes, .sources = MD_SOURCE_ALL,
-                      .cache = job->cache};
-    GPtrArray *titles = md_search(&films, NULL, NULL, &job->error);
-    GPtrArray *more = titles ? md_search(&series, NULL, NULL, &job->error) : NULL;
-    if (more) {
+                      .cache = job->cache, .stale_since = &series_stale};
+    char *error = NULL;
+    GPtrArray *more = md_search(&series, NULL, NULL, &error);
+    g_thread_join(films_thread);
+    if (films.titles && more) {
         job->items = g_ptr_array_new_with_free_func(item_free);
-        add_items(job->items, titles, job->dir);
+        add_items(job->items, films.titles, job->dir);
         add_items(job->items, more, job->dir);
-    } else if (titles) {
-        g_ptr_array_free(titles, TRUE);
+        job->stale_since = films.stale_since;
+        if (series_stale && (!job->stale_since || series_stale < job->stale_since))
+            job->stale_since = series_stale;
+    } else {
+        if (films.titles) g_ptr_array_free(films.titles, TRUE);
+        if (more) g_ptr_array_free(more, TRUE);
+        job->error = g_strdup(films.error ? films.error : error);
     }
+    g_free(films.error);
+    g_free(error);
     g_idle_add(on_preview_done, job);
     return NULL;
 }
 
 static void start_preview_load(MdCache cache)
 {
-    if (ui.preview_busy) return;
-    ui.preview_busy = true;
-    ui.preview_refreshed = cache == MD_CACHE_REFRESH;
+    if (ui.preview_busy || ui.preview_updating) return;
     PreviewJob *job = g_new0(PreviewJob, 1);
+    job->merge = ui.preview != NULL;
+    if (job->merge) ui.preview_updating = true;
+    else ui.preview_busy = true;
+    ui.preview_refreshed = cache == MD_CACHE_REFRESH;
     job->cache = cache;
     job->dir = g_strdup(ui.cfg.dir);
     job->min_minutes = ui.cfg.min_minutes;
     job->hide_variants = !ui.cfg.show_signed;
-    gtk_widget_show(ui.preview_spinner);
-    gtk_spinner_start(GTK_SPINNER(ui.preview_spinner));
-    set_label_text(ui.preview_note, "Neue Filme und Serien werden geladen …");
+    update_preview_spinner();
+    update_preview_note();
     g_thread_unref(g_thread_new("vorschau", preview_thread, job));
 }
 
-/* "Aktualisieren": die Auswahl der Kacheln geht dabei verloren, also vorher fragen */
+/* "Aktualisieren": alles neu holen; Auswahl und offene Titel bleiben dabei erhalten */
 static void on_preview_refresh_clicked(GtkButton *b, gpointer d)
 {
     (void)b;
     (void)d;
-    GPtrArray *selected = g_ptr_array_new();
-    GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
-    collect_from(selected, seen, ui.preview);
-    bool any = selected->len > 0;
-    g_hash_table_destroy(seen);
-    g_ptr_array_free(selected, TRUE);
-    if (!any || ask_confirmation("Vorschau neu laden?",
-                                 "Die Auswahl in der Vorschau geht verloren.", "Behalten",
-                                 "Neu laden", false))
-        start_preview_load(MD_CACHE_REFRESH);
+    start_preview_load(MD_CACHE_REFRESH);
 }
 
 /* ein Abschnitt: Überschrift, Kacheln, "Weitere anzeigen" */
@@ -3130,6 +3394,7 @@ static GtkWidget *build_preview_page(void)
     gtk_box_pack_start(GTK_BOX(page), top, FALSE, FALSE, 0);
 
     GtkWidget *scrolled, *column = new_page_column(&scrolled);
+    ui.preview_scrolled = scrolled;
     gtk_widget_set_margin_top(column, 0);
     add_preview_section(column, &ui.film_title, &ui.film_box, &ui.film_more,
                         G_CALLBACK(on_more_films_clicked));
@@ -3450,7 +3715,7 @@ static GtkWidget *build_news_section(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Seite Downloads
+ * Seite Warteschlange
  * ------------------------------------------------------------------------- */
 static void job_row_free(gpointer data)
 {
@@ -3818,7 +4083,7 @@ static void update_downloads_hero(const MdJobView *jobs, int count)
     g_free(title);
 
     GString *sub = g_string_new(NULL);
-    /* keine Restzeit: sie galt nur für den längsten laufenden Download, nicht für die offenen */
+    /* keine Restzeit: sie gälte nur für den längsten laufenden Download, nicht für die offenen */
     if (speed > 0) {
         char *text = md_format_size(speed);
         g_string_append_printf(sub, "%s/s · ", text);
@@ -4073,7 +4338,7 @@ static void on_limit_changed(GtkWidget *w, gpointer d)
     ui.cfg.limit_mb = gtk_spin_button_get_value(GTK_SPIN_BUTTON(ui.limit_spin));
     gtk_widget_set_sensitive(ui.limit_spin, ui.cfg.limit_on);
     apply_queue_settings();
-    settings_save();
+    settings_save_later();
 }
 
 static GtkWidget *build_downloads_page(void)
@@ -4148,7 +4413,7 @@ static GtkWidget *build_downloads_page(void)
  *
  * Alles Geladene als Kacheln wie in einer Mediathek: oben "Weiterschauen" und "Zuletzt
  * geladen", darunter Serien und Filme von A bis Z. Eine Serie öffnet sich mit ihren Staffeln
- * und Folgen. Wie weit jede Datei geschaut ist, steht in ~/.mediathek-downloader/wiedergabe.tsv.
+ * und Folgen. Wie weit jede Datei geschaut ist, steht in WATCH_FILE im Datenordner.
  * ------------------------------------------------------------------------- */
 /* bis zum Abspann geschaut */
 static bool watch_done(const WatchState *w)
@@ -4198,7 +4463,7 @@ static void watch_load(void)
     g_free(text);
 }
 
-static void watch_save(void)
+static void watch_write(void)
 {
     GString *out = g_string_new(NULL);
     GHashTableIter iter;
@@ -4218,6 +4483,41 @@ static void watch_save(void)
     g_file_set_contents(path, out->str, out->len, NULL);
     g_free(path);
     g_string_free(out, TRUE);
+}
+
+/* Während der Wiedergabe meldet der Player alle paar Sekunden den Stand. Wiedergabestand und
+ * Sehzeit kommen davon höchstens alle PROGRESS_SAVE_SECONDS in die Dateien, sofort beim
+ * Verlassen eines Videos, wenn es als gesehen gilt, und vor dem Beenden. */
+#define PROGRESS_SAVE_SECONDS 30
+static guint progress_save_id;
+
+/* Wiedergabestand und Sehzeit jetzt speichern */
+static void watch_save(void)
+{
+    if (progress_save_id) g_source_remove(progress_save_id);
+    progress_save_id = 0;
+    watch_write();
+    md_stats_save();
+}
+
+static gboolean on_progress_save_timer(gpointer data)
+{
+    (void)data;
+    progress_save_id = 0;
+    watch_save();
+    return G_SOURCE_REMOVE;
+}
+
+static void watch_save_later(void)
+{
+    if (!progress_save_id)
+        progress_save_id = g_timeout_add_seconds(PROGRESS_SAVE_SECONDS, on_progress_save_timer,
+                                                 NULL);
+}
+
+static void watch_save_pending(void)
+{
+    if (progress_save_id) watch_save();
 }
 
 /* Stand setzen; position < 0 vergisst ihn */
@@ -4462,10 +4762,11 @@ static void on_player_progress(const char *path, double position, double duratio
 {
     (void)data;
     if (duration > 0 && duration - position < 1) position = duration;
+    bool was_done = watch_done(watch_get(path));
     stats_progress(path, position, duration, left);
     watch_set(path, position, duration);
-    watch_save();
-    md_stats_save();
+    if (left || watch_done(watch_get(path)) != was_done) watch_save();
+    else watch_save_later();
     if (left && !ui.videos_rebuild_source && !ui.closed)
         ui.videos_rebuild_source = g_idle_add(on_videos_idle_rebuild, NULL);
 }
@@ -5280,6 +5581,32 @@ static void video_genres_save(void)
     g_string_free(out, TRUE);
 }
 
+/* Antworten von IMDb kommen beim Aufbau von "Meine Videos" oft dutzendweise kurz hintereinander:
+ * gespeichert wird, wenn zwei Sekunden lang keine mehr kam, spätestens vor dem Beenden */
+static guint video_genres_save_id;
+
+static gboolean on_video_genres_save_timer(gpointer data)
+{
+    (void)data;
+    video_genres_save_id = 0;
+    video_genres_save();
+    return G_SOURCE_REMOVE;
+}
+
+static void video_genres_save_later(void)
+{
+    if (video_genres_save_id) g_source_remove(video_genres_save_id);
+    video_genres_save_id = g_timeout_add_seconds(2, on_video_genres_save_timer, NULL);
+}
+
+static void video_genres_save_pending(void)
+{
+    if (!video_genres_save_id) return;
+    g_source_remove(video_genres_save_id);
+    video_genres_save_id = 0;
+    video_genres_save();
+}
+
 /* Kategorien einer Serie oder eines Films; NULL = noch unbekannt (dann wird nachgefragt).
  * Die Vorschau weiß es am genauesten, sonst IMDb. */
 static char **show_genres(const Show *show)
@@ -5292,7 +5619,7 @@ static char **show_genres(const Show *show)
                                   (const char *const *)group->genres))) {
         genres = g_strdupv(group->genres);
         g_hash_table_replace(ui.video_genres, g_strdup(key), genres);
-        video_genres_save();
+        video_genres_save_later();
     }
     if (!genres && !g_hash_table_contains(ui.video_genres_asked, key)) {
         g_hash_table_add(ui.video_genres_asked, g_strdup(key));
@@ -5324,7 +5651,7 @@ static gboolean on_video_genres_done(gpointer data)
     if (!g_hash_table_contains(ui.video_genres, job->key)) {
         g_hash_table_replace(ui.video_genres, g_strdup(job->key),
                              job->genres ? g_steal_pointer(&job->genres) : g_new0(char *, 1));
-        video_genres_save();
+        video_genres_save_later();
     }
     /* erst wenn alle Antworten da sind, sonst springt die Auswahl bei jeder Antwort */
     if (!g_hash_table_size(ui.video_genres_asked)) {
@@ -6538,7 +6865,7 @@ static void on_setting_changed(GtkWidget *w, gpointer d)
     c->auto_news = gtk_switch_get_active(GTK_SWITCH(news_switch));
     if (c->auto_news && !auto_news) start_news_load();      /* gleich nachsehen */
     apply_queue_settings();
-    settings_save();
+    settings_save_later();
     update_settings_rows();
     if (c->quality != old_quality) rebuild_results();   /* Größen der Treffer */
     /* Filter gilt sofort: Vorschau aus dem Zwischenspeicher neu aufbauen, neue Folgen neu */
@@ -7097,6 +7424,7 @@ static void on_action_open_log(GSimpleAction *a, GVariant *p, gpointer d)
     (void)a;
     (void)p;
     (void)d;
+    md_log_flush();
     if (g_file_test(md_log_path(), G_FILE_TEST_IS_REGULAR)) open_in_default_app(md_log_path());
     else show_info_bar(GTK_MESSAGE_INFO, "Es gibt noch kein Protokoll.");
 }
@@ -7468,7 +7796,8 @@ static void on_activate(GtkApplication *app, gpointer d)
     sync_genre_chips();
     sync_source_buttons();
     on_tick(NULL);
-    start_preview_load(MD_CACHE_USE);
+    /* sofort die Liste vom letzten Mal, egal wie alt; on_preview_done frischt sie dann auf */
+    start_preview_load(MD_CACHE_STALE);
     g_thread_unref(g_thread_new("gpu", gpu_check_thread, NULL));
     g_timeout_add_seconds(UPDATE_DELAY_SECONDS, on_update_timer, NULL);
     g_timeout_add_seconds(NEWS_INTERVAL_SECONDS, on_news_timer, NULL);
@@ -7504,7 +7833,10 @@ int main(int argc, char **argv)
     g_unix_signal_add(SIGHUP, on_quit_request, NULL);
 #endif
     int rc = g_application_run(G_APPLICATION(ui.app), argc, argv);
-    if (volume_save_id) save_volume(NULL);   /* Lautstärke kurz vor dem Beenden geändert */
+    /* kurz vor dem Beenden Geändertes, das noch auf seinen Zeitpunkt wartet */
+    settings_save_pending();
+    watch_save_pending();
+    video_genres_save_pending();
     md_shutdown();
     g_object_unref(ui.app);
     return rc;
