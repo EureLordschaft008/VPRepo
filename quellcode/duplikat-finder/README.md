@@ -1,4 +1,4 @@
-# Duplikat-Finder 1.0.4
+# Duplikat-Finder 1.0.5
 
 Findet doppelte Videos – und auf Wunsch Bilder – anhand ihres **Inhalts**: auch wenn sie
 anders kodiert (H.264 ↔ HEVC ↔ VP9 ↔ AV1), verkleinert, beschnitten, gespiegelt oder mit

@@ -12,7 +12,7 @@
 #     libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
 #     libchromaprint-dev
 
-VERSION = 1.0.4
+VERSION = 1.0.5
 DEBREV  = 1
 PREFIX ?= /usr/local
 CC     ?= gcc

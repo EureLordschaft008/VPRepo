@@ -186,17 +186,76 @@ GtkWidget *add_row(GtkWidget *list, const char *title, const char *subtitle, Gtk
     return r;
 }
 
-/* Seitenrahmen: zentrierte Spalte (höchstens max_width breit) in einem Scrollbereich */
-static void on_column_size_allocate(GtkWidget *w, GdkRectangle *a, gpointer d)
+/* Seitenrahmen: zentrierte Spalte (höchstens max_width breit) in einem Scrollbereich.
+ * DfClamp begrenzt nur die Breite, die das Kind bekommt; die Mindestbreite bleibt die
+ * des Inhalts, damit sich das Fenster frei verkleinern lässt. */
+typedef struct { GtkBin parent; int max_width; } DfClamp;
+typedef struct { GtkBinClass parent_class; } DfClampClass;
+G_DEFINE_TYPE(DfClamp, df_clamp, GTK_TYPE_BIN)
+
+static int clamp_width(DfClamp *c, int width)
 {
-    GtkWidget *box = d;
-    int max_width = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(box), "max-width"));
-    int margin = a->width > max_width + 48 ? (a->width - max_width) / 2 : 24;
-    if (gtk_widget_get_margin_start(box) != margin) {
-        gtk_widget_set_margin_start(box, margin);
-        gtk_widget_set_margin_end(box, margin);
-    }
+    return MIN(width, c->max_width);
+}
+
+static GtkSizeRequestMode df_clamp_request_mode(GtkWidget *w)
+{
     (void)w;
+    return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static void df_clamp_preferred_width(GtkWidget *w, int *min, int *nat)
+{
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(w));
+    *min = *nat = 0;
+    if (child && gtk_widget_get_visible(child)) gtk_widget_get_preferred_width(child, min, nat);
+    *nat = MAX(*min, clamp_width((DfClamp *)w, *nat));
+}
+
+static void df_clamp_preferred_height_for_width(GtkWidget *w, int width, int *min, int *nat)
+{
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(w));
+    *min = *nat = 0;
+    if (!child || !gtk_widget_get_visible(child)) return;
+    int cmin, cnat;
+    gtk_widget_get_preferred_width(child, &cmin, &cnat);
+    gtk_widget_get_preferred_height_for_width(child, MAX(cmin, clamp_width((DfClamp *)w, width)),
+                                              min, nat);
+}
+
+static void df_clamp_preferred_height(GtkWidget *w, int *min, int *nat)
+{
+    int wmin, wnat;
+    df_clamp_preferred_width(w, &wmin, &wnat);
+    df_clamp_preferred_height_for_width(w, wnat, min, nat);
+}
+
+static void df_clamp_size_allocate(GtkWidget *w, GtkAllocation *a)
+{
+    gtk_widget_set_allocation(w, a);
+    GtkWidget *child = gtk_bin_get_child(GTK_BIN(w));
+    if (!child || !gtk_widget_get_visible(child)) return;
+    int cmin, cnat;
+    gtk_widget_get_preferred_width(child, &cmin, &cnat);
+    GtkAllocation ca = *a;
+    ca.width = MAX(cmin, clamp_width((DfClamp *)w, a->width));
+    if (ca.width < a->width) ca.x += (a->width - ca.width) / 2;
+    gtk_widget_size_allocate(child, &ca);
+}
+
+static void df_clamp_class_init(DfClampClass *k)
+{
+    GtkWidgetClass *wk = GTK_WIDGET_CLASS(k);
+    wk->get_request_mode = df_clamp_request_mode;
+    wk->get_preferred_width = df_clamp_preferred_width;
+    wk->get_preferred_height = df_clamp_preferred_height;
+    wk->get_preferred_height_for_width = df_clamp_preferred_height_for_width;
+    wk->size_allocate = df_clamp_size_allocate;
+}
+
+static void df_clamp_init(DfClamp *c)
+{
+    gtk_widget_set_has_window(GTK_WIDGET(c), FALSE);
 }
 
 GtkWidget *new_page_column(GtkWidget **scroller, int max_width)
@@ -204,15 +263,15 @@ GtkWidget *new_page_column(GtkWidget **scroller, int max_width)
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER,
                                    GTK_POLICY_AUTOMATIC);
+    DfClamp *clamp = g_object_new(df_clamp_get_type(), NULL);
+    clamp->max_width = max_width + 48;      /* Inhalt + Seitenränder */
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_widget_set_hexpand(box, TRUE);
     gtk_widget_set_margin_top(box, 12);
     gtk_widget_set_margin_bottom(box, 24);
     gtk_widget_set_margin_start(box, 24);
     gtk_widget_set_margin_end(box, 24);
-    g_object_set_data(G_OBJECT(box), "max-width", GINT_TO_POINTER(max_width));
-    gtk_container_add(GTK_CONTAINER(scrolled), box);
-    g_signal_connect(scrolled, "size-allocate", G_CALLBACK(on_column_size_allocate), box);
+    gtk_container_add(GTK_CONTAINER(clamp), box);
+    gtk_container_add(GTK_CONTAINER(scrolled), GTK_WIDGET(clamp));
     *scroller = scrolled;
     return box;
 }
@@ -345,7 +404,8 @@ static const char CSS[] =
     ".df-eta { font-size: 125%; font-weight: bold; margin-top: 8px; }\n"
     ".df-log { font-family: monospace; font-size: 90%; }\n"
     ".df-mono { font-family: monospace; }\n"
-    ".df-toolbar { padding: 6px 12px; border-bottom: 1px solid alpha(@theme_fg_color, 0.12); }\n";
+    ".df-toolbar { padding: 6px 12px; border-bottom: 1px solid alpha(@theme_fg_color, 0.12); }\n"
+    ".df-toolbar flowboxchild { padding: 0; }\n";
 
 /* ---------------------------------------------------------------------------
  * Engine -> Oberfläche (die Callbacks laufen in Worker-Threads)

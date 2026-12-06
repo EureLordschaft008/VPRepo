@@ -1445,7 +1445,9 @@ GtkWidget *build_results_page(void)
     /* Werkzeugleiste */
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     add_css_class(bar, "df-toolbar");
+    /* zwei Gruppen, die bei schmalem Fenster untereinander rutschen */
     GtkWidget *row1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *row1r = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GMenu *sel = g_menu_new(), *s1 = g_menu_new(), *s2 = g_menu_new(), *s3 = g_menu_new();
     g_menu_append(s1, "Niedrigere Qualität markieren (beste behalten)", "res.sel-lowest");
     g_menu_append(s1, "Ältere markieren (neueste behalten)", "res.sel-newest");
@@ -1499,12 +1501,29 @@ GtkWidget *build_results_page(void)
     gtk_entry_set_placeholder_text(GTK_ENTRY(ui.res_search), "In Pfaden suchen (Strg+F)");
     gtk_entry_set_width_chars(GTK_ENTRY(ui.res_search), 26);
     g_signal_connect(ui.res_search, "search-changed", G_CALLBACK(on_filter_changed), NULL);
-    gtk_box_pack_end(GTK_BOX(row1), ui.res_search, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row1r), ui.res_search, FALSE, FALSE, 0);
     ui.res_sort_combo = combo_of(SORT_TEXT, G_N_ELEMENTS(SORT_TEXT));
-    gtk_box_pack_end(GTK_BOX(row1), ui.res_sort_combo, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row1r), ui.res_sort_combo, FALSE, FALSE, 0);
     ui.res_filter_combo = combo_of(FILTER_TEXT, G_N_ELEMENTS(FILTER_TEXT));
-    gtk_box_pack_end(GTK_BOX(row1), ui.res_filter_combo, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(bar), row1, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row1r), ui.res_filter_combo, FALSE, FALSE, 0);
+    GtkWidget *flow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(flow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), FALSE);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 1);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), 2);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 6);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 8);
+    gtk_widget_set_hexpand(row1r, TRUE);
+    gtk_widget_set_halign(row1r, GTK_ALIGN_END);
+    GtkWidget *parts[] = {row1, row1r};
+    for (int i = 0; i < 2; i++) {
+        gtk_container_add(GTK_CONTAINER(flow), parts[i]);
+        GtkWidget *child = gtk_widget_get_parent(parts[i]);
+        gtk_widget_set_can_focus(child, FALSE);
+        gtk_widget_set_hexpand(child, i == 1);
+        gtk_widget_set_halign(child, i == 1 ? GTK_ALIGN_END : GTK_ALIGN_START);
+    }
+    gtk_box_pack_start(GTK_BOX(bar), flow, FALSE, FALSE, 0);
     ui.res_summary = new_label("", "df-sub");
     add_css_class(ui.res_summary, "dim-label");
     gtk_box_pack_start(GTK_BOX(bar), ui.res_summary, FALSE, FALSE, 0);
