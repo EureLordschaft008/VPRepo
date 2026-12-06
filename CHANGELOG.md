@@ -64,6 +64,16 @@ ist die letzte Zahl die Paketversion: Das Programm bleibt gleich, nur das Paket 
 
 Bis Version 1.2 hieß das Programm ZDF-Downloader.
 
+### 2.8.3 (06.12.2026)
+- Die Vorschau steht beim Start sofort, mit der Liste vom letzten Mal („Stand: …“). Das Programm
+  frischt sie im Hintergrund auf und arbeitet die neue Liste ein, ohne Auswahl, offene Titel oder
+  die Ansicht zu verlieren; „Vorschau neu laden“ fragt darum nicht mehr nach.
+- Die Liste lädt etwa dreimal so schnell: sechs Anfragen gleichzeitig statt nacheinander.
+- Solange die alte Liste steht, holt ein Titel beim Öffnen oder Anhaken seine Folgen sofort frisch,
+  vor der Auffrischung im Hintergrund. Was es nicht mehr gibt, verschwindet mit einem Hinweis.
+- Schont SSDs: Das Protokoll wird gesammelt geschrieben, Einstellungen, Warteschlange und
+  Zwischenspeicher nur, wenn sich etwas geändert hat.
+
 ### 2.8.2 (12.11.2026)
 - Umwandlungen über die Grafikkarte weichen nicht mehr auf den Prozessor aus. Bei manchen Dateien
   scheiterte das Umrechnen in der Grafikkarte kurz vor dem Ende; dann dekodiert jetzt der
