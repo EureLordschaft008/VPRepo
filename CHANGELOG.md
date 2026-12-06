@@ -44,6 +44,11 @@ ist die letzte Zahl die Paketversion: Das Programm bleibt gleich, nur das Paket 
 
 ## Duplikat-Finder
 
+### 1.0.5 (06.12.2026)
+- Die Fenstergröße lässt sich wieder frei ziehen. Nach dem Maximieren auf einem breiten Bildschirm
+  war das Fenster vorher nicht mehr kleiner zu bekommen.
+- Die Werkzeugleiste der Ergebnisseite bricht bei schmalem Fenster in zwei Zeilen um.
+
 ### 1.0.4 (31.10.2026)
 - Lizenz GPL-3.0-or-later.
 - Ist „Symbolische Links nicht verfolgen“ aus, erscheint eine verlinkte Datei unter ihrem echten
