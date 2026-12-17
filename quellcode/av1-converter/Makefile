@@ -1,12 +1,9 @@
 # AV1-Converter – grafische Oberfläche (GTK 3) und Terminal-Version
 #
-#   make                 baut av1-converter (GUI) und av1-converter-cli
-#   make deb             baut das Paket av1-converter_<Version>_<Arch>.deb
-#   sudo make install    installiert nach /usr/local (ohne Paketverwaltung)
-#   sudo make uninstall  entfernt diese Installation wieder
+# Ziele: all (beide Programme), deb (Debian-Paket), install/uninstall (PREFIX, DESTDIR), clean
 
-VERSION = 1.4.0
-DEBREV  = 2
+VERSION = 1.4.1
+DEBREV  = 1
 PREFIX ?= /usr/local
 CC     ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra

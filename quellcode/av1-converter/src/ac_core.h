@@ -1,11 +1,8 @@
 /*
- * AV1-Converter – Engine (gemeinsam für Terminal- und GUI-Version)
+ * AV1-Converter – Schnittstelle der Engine (ac_core.c) für Terminal- und GUI-Version
  *
- * Die Engine sucht Videos in einem Ordner (inkl. Unterordner), prüft sie mit
- * ffprobe und wandelt sie nach AV1 um: per CPU mit HandBrake und dem Profil
- * „AV1 MKV 2160p60 4K“ oder per GPU (VAAPI) mit gleichwertigen Einstellungen.
- * Front-ends (ac_cli.c, ac_gui.c) steuern den Ablauf über ac_scan() /
- * ac_convert() und bekommen Meldungen und Fortschritt über die Callbacks in ac_fe.
+ * Ablauf: ac_init() – ac_scan() – ac_convert(); Meldungen und Fortschritt kommen
+ * über die Callbacks in ac_fe.
  */
 #ifndef AC_CORE_H
 #define AC_CORE_H
@@ -17,13 +14,11 @@
 #define AC_PRESET "AV1 MKV 2160p60 4K"     /* HandBrake-Profil, dem alles entspricht */
 
 /* Voreinstellungen (in der Oberfläche änderbar) */
-#define DEFAULT_CPU_JOBS 1      /* HandBrake: 1 Job 21,5 Bilder/s (1080p), 3 Jobs nur 25,6 – bei
-                                   3,2 GB (4K: 6,2 GB) Arbeitsspeicher je Job */
-#define DEFAULT_GPU_JOBS 3      /* VAAPI: 1 Job ~575, 2–3 Jobs ~850 Bilder/s (1080p, CPU-Dekoder);
-                                   der dritte hält die GPU ausgelastet, während einer analysiert */
-#define DEFAULT_RF 35.0         /* Qualität des Profils (HandBrake 1.11: RF 35, SVT-AV1 Preset 4) */
-#define DEFAULT_GPU_QUALITY 64  /* VAAPI-AV1 (0–255): 64 = gleiche Bildqualität wie RF 35 (PSNR/SSIM
-                                   gemessen), Dateien dafür ~25 % größer */
+#define DEFAULT_CPU_JOBS 1      /* HandBrake: mehr Jobs bringen kaum Tempo, brauchen aber je Job
+                                   3–6 GB Arbeitsspeicher */
+#define DEFAULT_GPU_JOBS 3      /* VAAPI: der dritte hält die GPU ausgelastet, während einer analysiert */
+#define DEFAULT_RF 35.0         /* Qualität (RF) wie im Profil */
+#define DEFAULT_GPU_QUALITY 64  /* VAAPI-AV1 (0–255): 64 ≈ Bildqualität von RF 35 (PSNR/SSIM) */
 #define DEFAULT_MIN_SAVING 10   /* % – kleinere Ersparnis: Original behalten */
 #define DISK_MIN_GB 10          /* darunter starten keine neuen Jobs (Warten auf Platz) */
 #define MAX_CPU_JOBS 8
@@ -41,8 +36,8 @@ typedef enum {
     AC_TODO,                    /* wird umgewandelt */
     AC_SKIP_AV1,                /* ist schon AV1 */
     AC_SKIP_DONE,               /* in einem früheren Lauf umgewandelt */
-    AC_SKIP_NOGAIN,             /* früher: AV1 wäre nicht kleiner geworden (auch per HandBrake) */
-    AC_SKIP_FAILED,             /* früher: Fehler */
+    AC_SKIP_NOGAIN,             /* in einem früheren Lauf: AV1 wäre nicht kleiner geworden */
+    AC_SKIP_FAILED,             /* in einem früheren Lauf fehlgeschlagen */
     AC_SKIP_EXISTS,             /* Ergebnis liegt schon im Ausgabeordner */
     AC_SKIP_UNREADABLE,         /* ffprobe findet kein Video */
     AC_STATE_COUNT
@@ -127,6 +122,8 @@ void ac_init(void);                             /* Pfade, Prioritäten */
 bool ac_have_ffmpeg(void);
 bool ac_have_mkvpropedit(void);                 /* mkvtoolnix: HDR-Angaben in den Container */
 void ac_log_open(void);                         /* neues Lauf-Log */
+void ac_log_flush(void);                        /* gepufferte Log-Zeilen jetzt schreiben */
+void ac_log_flush_from_signal(void);            /* dasselbe im Signal-Handler (ohne Sperre) */
 __attribute__((format(printf, 2, 3))) void ac_log(bool show, const char *fmt, ...);
 int ac_cleanup_temps(void);                     /* -> Anzahl entfernter Temp-Dateien */
 

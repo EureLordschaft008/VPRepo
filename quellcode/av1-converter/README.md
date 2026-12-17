@@ -1,4 +1,4 @@
-# AV1-Converter 1.4.0
+# AV1-Converter 1.4.1
 
 Wandelt alle Videos eines Ordners (inkl. Unterordner) nach AV1 um, um Speicherplatz zu sparen –
 mit den Einstellungen des HandBrake-Profils **„AV1 MKV 2160p60 4K“**. Als Programm mit

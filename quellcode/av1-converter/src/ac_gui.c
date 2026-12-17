@@ -1,22 +1,15 @@
 /*
  * AV1-Converter – grafische Oberfläche (GTK 3)
- * ============================================
- * Aufbau und Optik wie beim Intro-Cutter. Ablauf in vier Schritten:
- * Einstellungen -> Liste der Videos -> Umwandlung -> Fertig.
- * Quell- und Ausgabeordner lassen sich auch per Drag & Drop aus dem
- * Dateimanager setzen.
+ *
  * Die Engine (ac_core.c) läuft in einem eigenen Thread; Meldungen und
  * Fortschritt gelangen über g_idle_add() in den GTK-Hauptthread.
  * Der gesamte Zustand der Oberfläche liegt in der Struktur "ui" (Typ UiState).
  *
- * Aufbau dieser Datei: kleine Helfer – Engine -> Oberfläche (Callbacks) –
- * Einstellungen (Zustand, HandBrake-/GPU-Prüfung, Speichern) – Seite 1
- * Einstellungen – Drag & Drop – Seite 2 Suche – Seite 3 Videos – Seite 4
- * Umwandlung – Seite 5 Fertig – Ablauf – Aktion nach dem Ende (Herunterfahren
- * oder Beenden) – Fenster, Menü, Programmstart
- *
- * Aufruf:
- *     av1-converter
+ * Aufbau: kleine Helfer – Engine -> Oberfläche (Callbacks) – Einstellungen
+ * (Zustand, HandBrake-/GPU-Prüfung, Speichern) – Seite 1 Einstellungen –
+ * Drag & Drop – Seite 2 Suche – Seite 3 Videos – Seite 4 Umwandlung –
+ * Seite 5 Fertig – Verschieben an den Platz der Originale – Ablauf: Suche –
+ * Aktion nach dem Ende – Ablauf: Umwandlung – Fenster, Menü, Programmstart
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -705,6 +698,10 @@ static void settings_load(void)
 
 static void settings_save(void)
 {
+    if (ui.save_timer) {                        /* gesammeltes Speichern erübrigt sich */
+        g_source_remove(ui.save_timer);
+        ui.save_timer = 0;
+    }
     GKeyFile *kf = g_key_file_new();
     const char *G = SETTINGS_GROUP;
     char *path = settings_path();
@@ -730,8 +727,18 @@ static void settings_save(void)
         g_key_file_set_integer(kf, G, "fenster_hoehe", ui.window_height);
     }
     g_key_file_set_boolean(kf, G, "fenster_maximiert", ui.window_maximized);
-    g_mkdir_with_parents(AC_APP_DIR, 0755);
-    g_key_file_save_to_file(kf, path, NULL);
+    gsize len = 0;
+    char *data = g_key_file_to_data(kf, &len, NULL);
+    char *old = NULL;
+    gsize old_len = 0;
+    bool same = g_file_get_contents(path, &old, &old_len, NULL) && old_len == len &&
+                memcmp(old, data, len) == 0;            /* unverändert: nicht neu schreiben */
+    if (!same) {
+        g_mkdir_with_parents(AC_APP_DIR, 0755);
+        g_file_set_contents(path, data, (gssize)len, NULL);
+    }
+    g_free(old);
+    g_free(data);
     g_free(path);
     g_key_file_unref(kf);
 }
@@ -744,12 +751,13 @@ static gboolean on_save_timer(gpointer d)
     return G_SOURCE_REMOVE;
 }
 
-/* nach jeder Änderung (gesammelt) speichern */
+/* nach jeder Änderung speichern, gesammelt: erst 2 s nach der letzten Änderung (z. B. beim
+ * Ziehen der Fenstergröße); Beenden und Start eines Laufs speichern sofort */
 static void settings_changed(void)
 {
     if (ui.loading_settings || !ui.win) return;
     if (ui.save_timer) g_source_remove(ui.save_timer);
-    ui.save_timer = g_timeout_add(400, on_save_timer, NULL);
+    ui.save_timer = g_timeout_add(2000, on_save_timer, NULL);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1877,6 +1885,7 @@ static void on_open_run_log_clicked(GtkButton *b, gpointer d)
 {
     (void)b;
     (void)d;
+    ac_log_flush();
     if (g_file_test(AC_RUN_LOG, G_FILE_TEST_IS_REGULAR)) open_in_default_app(AC_RUN_LOG);
 }
 
@@ -1941,8 +1950,8 @@ static GtkWidget *build_done_page(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Fertige Dateien an den Platz der Originale verschieben – wie beim Intro-Cutter,
- * aber jederzeit möglich (die Liste überdauert Programmende und Neustart)
+ * Fertige Dateien an den Platz der Originale verschieben (jederzeit möglich,
+ * die Liste der Engine überdauert Programmende und Neustart)
  * ------------------------------------------------------------------------- */
 static void session_inhibit(bool on, const char *reason);
 static void quit_application(void);
@@ -2373,6 +2382,7 @@ static void on_countdown_response(GtkDialog *dialog, gint response, gpointer d)
     }
     settings_save();
     ac_log(false, "Umwandlung fertig – PC wird heruntergefahren");
+    ac_log_flush();
     char *reason = NULL;
     if (!request_power_off(&reason)) {
         char *t = g_strdup_printf("Herunterfahren nicht möglich: %s", reason);
@@ -2502,7 +2512,7 @@ static void on_start_clicked(GtkButton *b, gpointer d)
     session_inhibit(true, "AV1-Converter wandelt Videos um");
     show_page("process");
     ui.worker_thread = g_thread_new("umwandlung", processing_thread, sel);
-    g_usleep(50 * 1000);                            /* Engine meldet den Lauf an */
+    g_usleep(50 * 1000);                            /* Engine den Lauf anmelden lassen (ac_progress) */
     update_process_title();
     on_jobs_tick(NULL);
     ui.jobs_timer = g_timeout_add(500, on_jobs_tick, NULL);
@@ -2649,6 +2659,7 @@ static void on_action_open_log(GSimpleAction *a, GVariant *p, gpointer d)
     (void)a;
     (void)p;
     (void)d;
+    ac_log_flush();
     if (g_file_test(AC_RUN_LOG, G_FILE_TEST_IS_REGULAR)) open_in_default_app(AC_RUN_LOG);
     else show_info_bar(GTK_MESSAGE_INFO, "Es gibt noch kein Lauf-Protokoll.");
 }

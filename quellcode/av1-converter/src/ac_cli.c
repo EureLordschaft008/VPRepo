@@ -1,16 +1,9 @@
 /*
- * AV1-Converter – Terminal-Version
- * ================================
- * Wandelt alle Videos eines Ordners (inkl. Unterordner) nach AV1 um – mit den
- * Einstellungen des HandBrake-Profils „AV1 MKV 2160p60 4K“. Gut für lange Läufe
- * per SSH oder in einer tmux-Sitzung.
- *
- * Aufruf:
- *     av1-converter-cli [Optionen] QUELLORDNER
+ * AV1-Converter – Terminal-Version: Optionen auswerten, Engine (ac_core.h) aufrufen,
+ * Signale für Abbruch (Strg+C) und Pause (Strg+Z) behandeln.
  *
  * Exit-Codes: 0 = Erfolg, 1 = Fehler bei mindestens einer Datei, 2 = Aufruffehler,
- * 130 = abgebrochen. Strg+C bricht ab (fertige Dateien bleiben), Strg+Z pausiert
- * (weiter mit "fg").
+ * 130 = abgebrochen.
  */
 #define _GNU_SOURCE
 #include <glib.h>
@@ -59,7 +52,10 @@ static bool g_paused_by_tstp;
 static void on_cancel_signal(int sig)
 {
     (void)sig;
-    if (ac_cancel) _exit(130);                  /* zweites Strg+C: sofort */
+    if (ac_cancel) {                            /* zweites Strg+C: sofort */
+        ac_log_flush_from_signal();
+        _exit(130);
+    }
     ac_cancel = 1;
     static const char msg[] = "\nWird abgebrochen … (noch einmal Strg+C: sofort beenden)\n";
     if (write(2, msg, sizeof msg - 1)) {}

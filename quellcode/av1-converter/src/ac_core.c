@@ -1,37 +1,17 @@
 /*
- * AV1-Converter – Engine
- * ======================
- * Sucht Videos in einem Ordner (inkl. Unterordner) und wandelt sie nach AV1 um,
- * um Speicherplatz zu sparen. Bedient wird die Engine über ac_core.h – von der
- * Terminal-Version (ac_cli.c) und der grafischen Oberfläche (ac_gui.c).
+ * AV1-Converter – Engine (Schnittstelle: ac_core.h)
  *
- * Kodierung – entspricht dem HandBrake-Profil „AV1 MKV 2160p60 4K“:
- *   * CPU: HandBrake selbst mit genau diesem Profil (Flatpak fr.handbrake.ghb
- *     bevorzugt, sonst HandBrakeCLI): SVT-AV1 10 Bit, Preset/RF laut Profil,
- *     Auto-Crop, Decomb, höchstens 3840x2160 und 60 Bilder/s (Peak), erste
- *     Tonspur als Opus 160 kbit/s Stereo, Kapitel, MKV. Ohne HandBrake: ffmpeg
- *     mit libsvtav1 und denselben Werten.
- *   * GPU (Standard, 25- bis 40-mal so schnell): ffmpeg mit VAAPI (av1_vaapi, 10 Bit).
- *     Zuschnitt wie HandBrake (dessen Scan liefert die Werte, sonst cropdetect),
- *     Deinterlacing nur bei Interlaced-Material, Peak-Framerate 60, höchstens
- *     2160p, Ton und Kapitel wie im Profil. HEVC/VP9 dekodiert die GPU, H.264 die
- *     CPU (siehe want_hw_decode). Scheitert ein GPU-Job, wird mit CPU-Dekoder und
- *     danach per HandBrake wiederholt.
- *   * GPU + CPU parallel: die GPU nimmt die größten Dateien, die CPU die
- *     kleinsten. Gemessen insgesamt langsamer als GPU allein, weil
- *     HandBrake der GPU die CPU für Dekodierung und Kopien wegnimmt.
+ * Kodierwege, alle gleichwertig zum HandBrake-Profil AC_PRESET:
+ *   * CPU: HandBrake mit dem Profil (Flatpak oder HandBrakeCLI), ohne HandBrake
+ *     ffmpeg/libsvtav1 mit denselben Werten.
+ *   * GPU: ffmpeg mit av1_vaapi; Zuschnitt aus dem HandBrake-Scan, sonst cropdetect.
+ *     Scheitert ein GPU-Job, folgt ein Versuch mit CPU-Dekoder, dann HandBrake.
+ *   * Hybrid: die GPU nimmt die größten Dateien, die CPU die kleinsten.
  *
- * Sicherheit und Platz:
- *   * Jedes Ergebnis wird geprüft (AV1-Spur, Dauer). Ist es nicht mindestens
- *     min_saving % kleiner, bleibt das Original (und wird nie wieder versucht).
- *   * Originale werden erst ersetzt, wenn das Ergebnis vollständig und geprüft
- *     ist; geschrieben wird in eine versteckte Temp-Datei daneben.
- *   * Bearbeitete Dateien stehen in ~/.av1-converter/erledigt.tsv – ein neuer
- *     Lauf macht dort weiter, wo der letzte aufgehört hat. ffprobe-Ergebnisse
- *     werden zwischengespeichert, damit die Suche schnell bleibt.
- *   * Encoder laufen mit niedriger CPU- und I/O-Priorität, Standby ist gesperrt.
+ * Ergebnisse entstehen in einer versteckten Temp-Datei und ersetzen das Original
+ * erst nach der Prüfung (AV1-Spur, Dauer, Mindestersparnis).
  *
- * Aufbau dieser Datei: Konfiguration – kleine Helfer – Lauf-Log – Prozesse –
+ * Aufbau: Konfiguration – kleine Helfer – Lauf-Log – Prozesse –
  * Listen auf der Platte (Prüf-Cache, erledigte Dateien) – Analyse (ffprobe) –
  * Suche – HandBrake und GPU erkennen – Zuschnitt – Befehle – laufende Jobs,
  * Pause und Watchdog – Ergebnis prüfen und ablegen – Verteilung auf CPU/GPU –
@@ -51,6 +31,7 @@
 #include <glob.h>
 #include <math.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,7 +70,7 @@ static const char *const SKIP_DIRS[] = {"BDMV", "VIDEO_TS", "AUDIO_TS", "@eaDir"
 #define MAX_W 3840              /* Profil: höchstens 2160p */
 #define MAX_H 2160
 #define MAX_FPS 60              /* Profil: Peak-Framerate */
-#define TMP_TAG ".av1-tmp"      /* Temp-Dateien: .<Name>.av1-tmp.mkv */
+#define TMP_TAG ".av1-tmp"      /* Temp-Dateien: .<Name>.av1-tmp-<PID>.mkv */
 #define ERR_TAIL 8192           /* so viel Fehlerausgabe je Job behalten */
 #define EARLY_CHECK_PCT 20.0    /* ab diesem Fortschritt wird die Endgröße hochgerechnet ... */
 #define EARLY_MARGIN 1.3        /* ... liegt sie so weit über dem Ziel: früh abbrechen (kein Gewinn) */
@@ -266,16 +247,98 @@ static bool command_exists(const char *name)
 
 /* ---------------------------------------------------------------------------
  * Lauf-Log (~/.av1-converter/last_run.log)
+ * Zeilen sammeln sich im Speicher und gehen gebündelt auf die Platte: spätestens
+ * LOG_FLUSH_SECS nach der ältesten ungeschriebenen Zeile, sofort bei vollem Puffer,
+ * am Ende eines Laufs, beim Beenden (atexit) und bei Absturzsignalen.
  * ------------------------------------------------------------------------- */
+#define LOG_FLUSH_SECS 15
+#define LOG_BUF_SIZE (64 * 1024)
+
 static GMutex g_log_lock;
-static FILE *g_log_file;
+static GCond g_log_cond;
+static int g_log_fd = -1;
+static char g_log_buf[LOG_BUF_SIZE];
+static size_t g_log_len;
+static gint64 g_log_since;      /* monotone Zeit der ältesten ungeschriebenen Zeile */
+
+static void log_write_all(int fd, const char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+/* Puffer schreiben. Aufruf mit g_log_lock */
+static void log_flush_locked(void)
+{
+    if (g_log_fd >= 0 && g_log_len) log_write_all(g_log_fd, g_log_buf, g_log_len);
+    g_log_len = 0;
+}
+
+void ac_log_flush(void)
+{
+    g_mutex_lock(&g_log_lock);
+    log_flush_locked();
+    g_mutex_unlock(&g_log_lock);
+}
+
+/* Schreibt den Puffer ohne Sperre (nur write(): im Signal-Handler zulässig) */
+void ac_log_flush_from_signal(void)
+{
+    int fd = g_log_fd;
+    size_t n = g_log_len;
+    if (fd >= 0 && n > 0 && n <= LOG_BUF_SIZE) {
+        log_write_all(fd, g_log_buf, n);
+        g_log_len = 0;
+    }
+}
+
+/* Absturz (SIGSEGV, SIGABRT …): Puffer sichern, dann mit dem Standardverhalten enden */
+static void on_crash_signal(int sig)
+{
+    ac_log_flush_from_signal();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* schreibt den Puffer, sobald seine älteste Zeile LOG_FLUSH_SECS alt ist; schläft, solange er leer ist */
+static gpointer log_flush_thread(gpointer d)
+{
+    (void)d;
+    g_mutex_lock(&g_log_lock);
+    while (true) {
+        if (!g_log_len) {
+            g_cond_wait(&g_log_cond, &g_log_lock);
+            continue;
+        }
+        gint64 due = g_log_since + (gint64)LOG_FLUSH_SECS * G_TIME_SPAN_SECOND;
+        if (g_get_monotonic_time() >= due) log_flush_locked();
+        else g_cond_wait_until(&g_log_cond, &g_log_lock, due);
+    }
+    return NULL;
+}
 
 void ac_log_open(void)
 {
+    static gsize once;
+    if (g_once_init_enter(&once)) {
+        atexit(ac_log_flush);
+        static const int crash_sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+        struct sigaction sa = {.sa_handler = on_crash_signal, .sa_flags = SA_RESETHAND};
+        sigemptyset(&sa.sa_mask);
+        for (size_t i = 0; i < G_N_ELEMENTS(crash_sigs); i++) sigaction(crash_sigs[i], &sa, NULL);
+        g_thread_unref(g_thread_new("log", log_flush_thread, NULL));
+        g_once_init_leave(&once, 1);
+    }
     g_mutex_lock(&g_log_lock);
-    if (g_log_file) fclose(g_log_file);
+    log_flush_locked();
+    if (g_log_fd >= 0) close(g_log_fd);
     g_mkdir_with_parents(AC_APP_DIR, 0755);
-    g_log_file = fopen(AC_RUN_LOG, "w");
+    g_log_fd = open(AC_RUN_LOG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     g_mutex_unlock(&g_log_lock);
 }
 
@@ -286,11 +349,23 @@ void ac_log(bool show, const char *fmt, ...)
     char *msg = g_strdup_vprintf(fmt, ap);
     va_end(ap);
     g_mutex_lock(&g_log_lock);
-    if (g_log_file) {
+    if (g_log_fd >= 0) {
         GDateTime *dt = g_date_time_new_now_local();
         char *stamp = g_date_time_format(dt, "%Y-%m-%d %H:%M:%S");
-        fprintf(g_log_file, "%s %s\n", stamp, msg);
-        fflush(g_log_file);
+        char *line = g_strdup_printf("%s %s\n", stamp, msg);
+        size_t n = strlen(line);
+        if (g_log_len + n > LOG_BUF_SIZE) log_flush_locked();
+        if (n > LOG_BUF_SIZE) {
+            log_write_all(g_log_fd, line, n);
+        } else {
+            if (!g_log_len) {
+                g_log_since = g_get_monotonic_time();
+                g_cond_signal(&g_log_cond);
+            }
+            memcpy(g_log_buf + g_log_len, line, n);
+            g_log_len += n;
+        }
+        g_free(line);
         g_free(stamp);
         g_date_time_unref(dt);
     }
@@ -417,7 +492,7 @@ static int proc_exit_code(int status)
     return -1;
 }
 
-/* Ausgabe sammeln (stdout und stderr getrennt, je höchstens max Byte) */
+/* Ausgabe sammeln (stdout und stderr getrennt, je höchstens ~4 MiB) */
 typedef struct {
     GString *out, *err;
 } Capture;
@@ -434,7 +509,7 @@ static void capture_err(void *ctx, const char *line)
     if (c->err && c->err->len < 4 * 1024 * 1024) g_string_append_printf(c->err, "%s\n", line);
 }
 
-/* kurzes Programm ausführen (ffprobe, HandBrake-Scan) -> Exit-Code, -1 bei Fehler/Timeout */
+/* kurzes Programm ausführen (ffprobe, HandBrake-Scan) -> Exit-Code, -1 bei Fehler/Timeout/Abbruch */
 static int run_capture(char **argv, int prio, double timeout, GString *out, GString *err)
 {
     Proc p;
@@ -501,7 +576,7 @@ static char **argv_finish(GPtrArray *a)
  *   probe_cache.tsv:  Pfad \t Größe \t mtime \t Analysewerte …
  * ------------------------------------------------------------------------- */
 typedef struct {
-    char status[12];            /* ok, nogain, failed */
+    char status[12];            /* ok, nogain, nogain-cpu, failed */
     long long size, mtime, new_size;
 } DoneEntry;
 
@@ -563,19 +638,36 @@ static void done_compact(GHashTable *t, long lines)
 }
 
 /* Ergebnis im Ausgabeordner merken, damit es später an den Platz des Originals kann:
- * Größe \t mtime des Originals \t Größe des Ergebnisses \t Original \t Ergebnis */
-static void pending_append(const AcVideo *v, const char *dest, long long dest_size)
+ * Größe \t mtime des Originals \t Größe des Ergebnisses \t Original \t Ergebnis.
+ * pending_line hängt die Zeile an s an (false bei Tab/Zeilenumbruch im Pfad),
+ * pending_write schreibt gesammelte Zeilen mit einem fsync. */
+static bool pending_line(GString *s, const AcVideo *v, const char *dest, long long dest_size)
 {
-    if (strpbrk(v->path, "\t\n") || strpbrk(dest, "\t\n")) return;
+    if (strpbrk(v->path, "\t\n") || strpbrk(dest, "\t\n")) return false;
+    g_string_append_printf(s, "%lld\t%lld\t%lld\t%s\t%s\n", v->size, v->mtime, dest_size, v->path,
+                           dest);
+    return true;
+}
+
+static void pending_write(const GString *s)
+{
+    if (!s->len) return;
     g_mutex_lock(&g_done_lock);
     FILE *f = fopen(PENDING_DB, "a");
     if (f) {
-        fprintf(f, "%lld\t%lld\t%lld\t%s\t%s\n", v->size, v->mtime, dest_size, v->path, dest);
+        fwrite(s->str, 1, s->len, f);
         fflush(f);
         fsync(fileno(f));
         fclose(f);
     }
     g_mutex_unlock(&g_done_lock);
+}
+
+static void pending_append(const AcVideo *v, const char *dest, long long dest_size)
+{
+    GString *s = g_string_new(NULL);
+    if (pending_line(s, v, dest, dest_size)) pending_write(s);
+    g_string_free(s, TRUE);
 }
 
 /* Ordner samt Eltern anlegen; neu angelegte merken (die werden nach dem Verschieben
@@ -869,6 +961,7 @@ static void walk_dir(Walk *w, const char *dir, const char *rel)
 typedef struct {
     GMutex lock;
     int probed;
+    int changed;                /* neue Cache-Einträge seit dem letzten Speichern */
     GHashTable *cache;
 } ProbeShared;
 
@@ -882,6 +975,7 @@ static void probe_worker(gpointer data, gpointer user)
             char *ser = probe_serialize(v);
             g_mutex_lock(&ps->lock);
             g_hash_table_replace(ps->cache, g_strdup(v->path), ser);
+            ps->changed++;
             g_mutex_unlock(&ps->lock);
         }
         if (!ok) v->state = AC_SKIP_UNREADABLE;
@@ -971,7 +1065,8 @@ int ac_scan(const char *src, const AcOptions *o, AcScan *s, const char **err)
         g_mutex_lock(&ps.lock);
         int probed = ps.probed;
         if (now_secs() > next_save) {               /* Zwischenstand sichern (Absturz, Abbruch) */
-            probe_cache_save(ps.cache);
+            if (ps.changed) probe_cache_save(ps.cache);
+            ps.changed = 0;
             next_save = now_secs() + 60;
         }
         g_mutex_unlock(&ps.lock);
@@ -996,11 +1091,12 @@ int ac_scan(const char *src, const AcOptions *o, AcScan *s, const char **err)
                 removed++;
             }
         if (removed) ac_log(false, "Prüf-Cache: %d veraltete Einträge entfernt", removed);
+        ps.changed += removed;
         g_free(prefix);
         g_hash_table_unref(seen);
     }
     g_free(root);
-    probe_cache_save(ps.cache);
+    if (ps.changed) probe_cache_save(ps.cache);     /* unverändert: Datei nicht neu schreiben */
     g_hash_table_unref(ps.cache);
     g_mutex_clear(&ps.lock);
     ac_log(false, "Suche: %u Videos, %d aus dem Cache", found->len, from_cache);
@@ -1024,9 +1120,8 @@ int ac_scan(const char *src, const AcOptions *o, AcScan *s, const char **err)
         if (!strcmp(v->vcodec, "av1")) {
             v->state = AC_SKIP_AV1;
         } else if (d && d->size == v->size && d->mtime == v->mtime) {
-            /* "nogain": die GPU (bzw. eine ältere Version) brachte keinen Gewinn – im Modus
-             * „GPU + CPU parallel“ versucht es HandBrake, das schafft bei stark komprimierten
-             * Videos oft noch 13–25 %; "nogain-cpu": auch HandBrake nicht, endgültig */
+            /* "nogain": GPU ohne Gewinn – im Hybridmodus versucht es noch HandBrake, das schafft
+             * bei stark komprimierten Videos oft noch etwas; "nogain-cpu": endgültig */
             if (!strcmp(d->status, "nogain") && o->mode == AC_MODE_HYBRID) v->cpu_only = true;
             else
                 v->state = !strcmp(d->status, "ok") ? AC_SKIP_DONE
@@ -1078,6 +1173,39 @@ static void hb_prefix(GPtrArray *a, const AcHandbrake *hb)
     else argv_add(a, "HandBrakeCLI", NULL);
 }
 
+/* Exportdatei für das HandBrake-Profil im RAM: im Laufzeitordner (XDG_RUNTIME_DIR, tmpfs),
+ * beim Flatpak in dessen Unterordner app/<ID>, den die Sandbox unter demselben Pfad sieht.
+ * NULL ohne Laufzeitordner. */
+static char *preset_export_runtime_path(const AcHandbrake *hb)
+{
+    const char *rt = g_getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt || !g_file_test(rt, G_FILE_TEST_IS_DIR)) return NULL;
+    char *dir = hb->flatpak ? g_build_filename(rt, "app", FLATPAK_ID, NULL) : g_strdup(rt);
+    char *path = NULL;
+    if (g_mkdir_with_parents(dir, 0700) == 0) {
+        char *name = g_strdup_printf("av1-converter-profil-%d.json", (int)getpid());
+        path = g_build_filename(dir, name, NULL);
+        g_free(name);
+    }
+    g_free(dir);
+    return path;
+}
+
+/* Profil AC_PRESET nach path exportieren -> Inhalt (NULL bei Fehler) */
+static char *preset_export(const AcHandbrake *hb, const char *path)
+{
+    g_remove(path);
+    GPtrArray *a = argv_new();
+    hb_prefix(a, hb);
+    argv_add(a, "-Z", AC_PRESET, "--preset-export", "av1-converter", "--preset-export-file", path,
+             NULL);
+    run_capture(argv_finish(a), PRIO_NORMAL, 60, NULL, NULL);
+    g_ptr_array_free(a, TRUE);
+    char *json = NULL;
+    if (!g_file_get_contents(path, &json, NULL, NULL)) json = NULL;
+    return json;
+}
+
 /* "\"Key\": Wert" aus dem exportierten Profil (einfaches JSON) */
 static char *json_value(const char *json, const char *key)
 {
@@ -1113,18 +1241,20 @@ bool ac_handbrake_detect(AcHandbrake *hb)
     g_ptr_array_free(a, TRUE);
     const char *ver = strstr(out->str, "HandBrake ");
     if (ver) sscanf(ver + 10, "%31s", hb->version);
-    /* Profil exportieren und Kernwerte auslesen (ab Version 1.11: Preset 4, RF 35) */
-    g_mkdir_with_parents(AC_APP_DIR, 0755);
-    g_remove(PRESET_EXPORT);
-    a = argv_new();
-    hb_prefix(a, hb);
-    argv_add(a, "-Z", AC_PRESET, "--preset-export", "av1-converter", "--preset-export-file",
-             PRESET_EXPORT, NULL);
-    run_capture(argv_finish(a), PRIO_NORMAL, 60, NULL, NULL);
-    g_ptr_array_free(a, TRUE);
     g_string_free(out, TRUE);
-    char *json = NULL;
-    if (g_file_get_contents(PRESET_EXPORT, &json, NULL, NULL)) {
+    /* Profil exportieren und Kernwerte auslesen: im RAM, sonst im Programmordner */
+    char *json = NULL, *rt_path = preset_export_runtime_path(hb);
+    if (rt_path) {
+        json = preset_export(hb, rt_path);
+        g_remove(rt_path);
+        g_free(rt_path);
+        if (json) g_remove(PRESET_EXPORT);         /* Datei älterer Versionen */
+    }
+    if (!json) {
+        g_mkdir_with_parents(AC_APP_DIR, 0755);
+        json = preset_export(hb, PRESET_EXPORT);
+    }
+    if (json) {
         char *enc = json_value(json, "VideoEncoder"), *preset = json_value(json, "VideoPreset"),
              *rf = json_value(json, "VideoQualitySlider");
         hb->available = enc && strstr(enc, "av1");
@@ -1293,11 +1423,10 @@ static GPtrArray *build_handbrake_cmd(const AcVideo *v, const AcOptions *o, cons
     return a;
 }
 
-/* Wer dekodiert bei einem GPU-Job? Die GPU spart viel CPU (4K-HEVC: 2,8 statt 9 Kerne bei
- * gleichem Tempo), ist bei H.264 aber langsamer (1080p: ~500 statt ~850 Bilder/s), weil die
- * Bilder für den Zuschnitt zurückkopiert werden. Also: HEVC/VP9 immer per GPU, H.264 nur im
- * Hybridmodus (dann braucht HandBrake die CPU). Interlaced-Material und Formate, die VAAPI
- * nicht dekodiert (z. B. H.264 10 Bit, 4:2:2), bleiben bei der CPU. */
+/* Wer dekodiert bei einem GPU-Job? GPU-Dekodierung spart viel CPU, ist bei H.264 aber
+ * langsamer, weil die Bilder für den Zuschnitt zurückkopiert werden. Also: HEVC/VP9 immer per
+ * GPU, H.264 nur im Hybridmodus (dann braucht HandBrake die CPU). Interlaced-Material und
+ * Formate, die VAAPI nicht dekodiert (z. B. H.264 10 Bit, 4:2:2), bleiben bei der CPU. */
 static bool want_hw_decode(const AcVideo *v, AcMode mode)
 {
     static const char *const fmts[] = {"yuv420p", "yuvj420p", "yuv420p10le", NULL};
@@ -1398,9 +1527,8 @@ static GPtrArray *build_ffmpeg_cmd(const AcVideo *v, const AcOptions *o, const A
 
 /* ---------------------------------------------------------------------------
  * Laufende Jobs, Pause, Watchdog
- * ------------------------------------------------------------------------- */
-/* ---------------------------------------------------------------------------
- * Restdauer: Modell aus Messungen.
+ *
+ * Vorab die Restdauer, ein Modell aus Messungen:
  * Aufwand einer Datei = Bilder × Bildpunkte / Durchsatz + Fixkosten (Analyse,
  * Start, Prüfung). Während des Laufs wird das Modell an das tatsächliche Tempo
  * angepasst (siehe ac_progress).
@@ -2020,7 +2148,7 @@ static Result convert_one(Sched *s, AcVideo *v, bool gpu, bool hw_decode, bool f
         char a[32], b[32];
         temp_remove(tmp);
         g_string_free(e.err_tail, TRUE);
-        bool retry = gpu && o->mode == AC_MODE_HYBRID;   /* nur „GPU + CPU parallel“ */
+        bool retry = gpu && o->mode == AC_MODE_HYBRID;   /* nur im Hybridmodus */
         if (!retry) done_append(gpu ? "nogain" : "nogain-cpu", v, (long long)e.projected);
         ac_log(true, "KEIN GEWINN  %s  %s → ca. %s (hochgerechnet bei %.0f %%) – abgebrochen%s · %s",
                v->rel, ac_format_bytes((double)v->size, a, sizeof a),
@@ -2057,7 +2185,7 @@ static Result convert_one(Sched *s, AcVideo *v, bool gpu, bool hw_decode, bool f
         ac_format_duration(active_clock() - t0, d, sizeof d);
         if (ratio > 1 - o->min_saving / 100.0) {
             temp_remove(tmp);
-            bool retry = gpu && o->mode == AC_MODE_HYBRID;   /* nur „GPU + CPU parallel“ */
+            bool retry = gpu && o->mode == AC_MODE_HYBRID;   /* nur im Hybridmodus */
             if (!retry) done_append(gpu ? "nogain" : "nogain-cpu", v, new_size);
             ac_log(true, "KEIN GEWINN  %s  %s → %s (%+.0f %%) – %s · %s · %s", v->rel, a, b,
                    (ratio - 1) * 100, retry ? "HandBrake versucht es" : "Original bleibt", method, d);
@@ -2409,6 +2537,7 @@ bool ac_convert(AcVideo *const *sel, int n, const AcOptions *o, const AcHandbrak
     ac_format_duration(st->secs, dur, sizeof dur);
     ac_log(true, "%s: %d umgewandelt (%s → %s, gespart %s), %d ohne Gewinn, %d Fehler · Dauer %s",
            st->aborted ? "Abgebrochen" : "Fertig", st->ok, in, out, saved, st->nogain, st->err, dur);
+    ac_log_flush();
     g_free(s.taken);
     g_queue_clear(&s.retry);
     g_mutex_clear(&s.lock);
@@ -2506,7 +2635,7 @@ bool ac_cpu_load(double *cpu)
 
 /* ---------------------------------------------------------------------------
  * Nachträglich: fertige Ergebnisse an den Platz der Originale verschieben
- * (wie beim Intro-Cutter, aber die Liste überdauert Programmende und Neustart)
+ * (die Liste ausgabe.tsv überdauert Programmende und Neustart)
  * ------------------------------------------------------------------------- */
 typedef struct {
     long long orig_size, orig_mtime, dest_size;
@@ -2570,8 +2699,7 @@ static void pending_save(GPtrArray *list)
     g_string_free(s, TRUE);
 }
 
-/* Ergebnisse früherer Läufe (auch älterer Programmversionen ohne Liste) in die Liste
- * aufnehmen: erfolgreich umgewandelt (laut erledigt.tsv, Original seitdem unverändert) und
+/* Ergebnisse früherer Läufe, die noch nicht in der Liste stehen, aufnehmen: erfolgreich umgewandelt (laut erledigt.tsv, Original seitdem unverändert) und
  * das Ergebnis liegt noch im Ausgabeordner */
 static void adopt_results(GArray *found, const AcOptions *o)
 {
@@ -2581,6 +2709,7 @@ static void adopt_results(GArray *found, const AcOptions *o)
     GHashTable *known = g_hash_table_new(g_str_hash, g_str_equal);
     for (guint i = 0; i < list->len; i++) g_hash_table_add(known, ((Pending *)list->pdata[i])->orig);
     int adopted = 0;
+    GString *lines = g_string_new(NULL);
     for (guint i = 0; i < found->len; i++) {
         AcVideo *v = &g_array_index(found, AcVideo, i);
         if (v->state != AC_SKIP_DONE || g_hash_table_contains(known, v->path)) continue;
@@ -2595,12 +2724,12 @@ static void adopt_results(GArray *found, const AcOptions *o)
             g_free(name);
         }
         struct stat st;
-        if (stat(dest, &st) == 0 && S_ISREG(st.st_mode)) {
-            pending_append(v, dest, st.st_size);
+        if (stat(dest, &st) == 0 && S_ISREG(st.st_mode) && pending_line(lines, v, dest, st.st_size))
             adopted++;
-        }
         g_free(dest);
     }
+    pending_write(lines);
+    g_string_free(lines, TRUE);
     if (adopted)
         ac_log(true, "%d fertige Ergebnisse früherer Läufe im Ausgabeordner gefunden – sie lassen "
                "sich an den Platz der Originale verschieben.", adopted);
@@ -2877,6 +3006,7 @@ bool ac_move_to_originals(AcMoveStats *ms)
            ms->moved, ms->skipped, ms->failed, ac_format_bytes((double)ms->orig_bytes, a, sizeof a),
            ac_format_bytes((double)(ms->orig_bytes - ms->dest_bytes), b, sizeof b),
            ms->dirs_removed ? " · leere Ausgabeordner entfernt" : "");
+    ac_log_flush();
     return !ac_cancel;
 }
 
