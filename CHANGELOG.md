@@ -6,7 +6,13 @@ ist die letzte Zahl die Paketversion: Das Programm bleibt gleich, nur das Paket 
 
 ## AV1-Converter
 
-### Noch ohne neues Paket
+### 1.4.1 (17.12.2026)
+- Das Lauf-Protokoll wird gesammelt geschrieben statt nach jeder Zeile: spätestens nach 15 s,
+  beim Beenden und bei einem Absturz. Das spart Schreibzugriffe bei langen Läufen.
+- Ergebnisse, die noch an den Platz des Originals kommen, werden gesammelt mit einem `fsync`
+  gesichert.
+- Die Oberfläche speichert ihre Einstellungen erst 2 s nach der letzten Änderung und nur, wenn sich
+  etwas geändert hat.
 - Lizenz GPL-3.0-or-later.
 
 ### 1.4.0-2 (31.10.2026)
