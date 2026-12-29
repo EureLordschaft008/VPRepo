@@ -159,6 +159,7 @@ typedef enum {
     DF_PHASE_AUDIO,             /* Ton-Fingerabdrücke (Teilclips) */
     DF_PHASE_COMPARE,           /* Vergleich */
     DF_PHASE_PARTIAL,           /* Teilclips vergleichen */
+    DF_PHASE_IDENTICAL,         /* byte-identische Dateien suchen */
 } DfPhase;
 
 typedef struct {

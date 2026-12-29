@@ -473,11 +473,13 @@ static int decode_next(Video *v)
 
 /* Bild an Position t (Sekunden ab Start) dekodieren -> true, wenn v->frame gültig.
  * Liegt t kurz hinter dem zuletzt dekodierten Bild, wird weiterdekodiert statt
- * gesprungen. Nicht-Referenzbilder (B-Frames) werden auf dem Weg übersprungen. */
+ * gesprungen. Nicht-Referenzbilder (B-Frames) werden auf dem Weg übersprungen.
+ * Einzelbilder werden ohne Sprung gelesen: der image2-Demuxer (JPEG) liefert
+ * nach einem Sprung nur noch Dateiende. */
 static bool seek_decode(Video *v, double t, double prev_t)
 {
     bool sequential = !isnan(prev_t) && t >= prev_t && t - prev_t < 4.0 && !v->eof;
-    if (!sequential) {
+    if (!sequential && !v->is_image) {
         int64_t ts = (int64_t)(t / av_q2d(v->vst->time_base));
         if (v->vst->start_time != AV_NOPTS_VALUE) ts += v->vst->start_time;
         if (t <= 0.05) ts = v->vst->start_time != AV_NOPTS_VALUE ? v->vst->start_time : 0;

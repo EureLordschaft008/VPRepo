@@ -75,12 +75,30 @@ bool df_db_audio_put(int64_t id, long long size, long long mtime, const uint32_t
 GHashTable *df_db_notmatch_load(void);          /* Schlüssel: Paar (a<<32|b) als gint64* */
 GHashTable *df_db_ignored_load(void);           /* Pfade */
 int64_t df_pair_key(int64_t a, int64_t b);
+/* Prüfsumme des ganzen Inhalts, gültig bei gleicher Größe und Änderungszeit */
+bool df_db_hash_get(const char *path, long long size, long long mtime, uint8_t *digest);
+bool df_db_hash_put(const char *path, long long size, long long mtime, const uint8_t *digest);
+
+/* ---------------------------------------------------------------------------
+ * Byte-identische Dateien (df_identical.c)
+ * ------------------------------------------------------------------------- */
+#define DF_DIGEST_LEN 32                        /* SHA-256 */
+
+typedef struct {
+    const char *path;
+    long long size, mtime;
+} DfHashInput;
+
+/* first[i] = Index der ersten Datei mit demselben Inhalt (i selbst, wenn keine)
+ * -> Anzahl der Dateien mit first[i] != i */
+int df_find_identical(const DfHashInput *in, int n, int *first);
 
 /* ---------------------------------------------------------------------------
  * Vergleich (df_scan.c)
  * ------------------------------------------------------------------------- */
-int df_compare(const DfOptions *o, DfFile *files, int n, const bool *is_new, DfResult *res,
-               DfStats *st);
+/* same[i] >= 0: Dateien mit gleichem Wert sind byte-identisch */
+int df_compare(const DfOptions *o, DfFile *files, int n, const bool *is_new, const int *same,
+               DfResult *res, DfStats *st);
 
 /* ---------------------------------------------------------------------------
  * Hilfen (df_util.c)

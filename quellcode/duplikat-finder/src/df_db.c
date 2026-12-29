@@ -77,7 +77,9 @@ bool df_db_open(void)
          " size INTEGER, mtime INTEGER, status INTEGER, error TEXT, fp BLOB);"
          "CREATE TABLE IF NOT EXISTS notmatch(a INTEGER, b INTEGER, PRIMARY KEY(a, b))"
          " WITHOUT ROWID;"
-         "CREATE TABLE IF NOT EXISTS ignored(path TEXT PRIMARY KEY) WITHOUT ROWID;");
+         "CREATE TABLE IF NOT EXISTS ignored(path TEXT PRIMARY KEY) WITHOUT ROWID;"
+         "CREATE TABLE IF NOT EXISTS hashes(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER,"
+         " sha BLOB) WITHOUT ROWID;");
     exec("INSERT OR IGNORE INTO meta VALUES('schema', '1');");
     df_db_unlock();
     return true;
@@ -376,6 +378,7 @@ int df_db_prune_missing(void)
         }
         exec("DELETE FROM notmatch WHERE a NOT IN (SELECT id FROM files) OR"
              " b NOT IN (SELECT id FROM files);");
+        exec("DELETE FROM hashes WHERE path NOT IN (SELECT path FROM files);");
         exec("COMMIT;");
     }
     sqlite3_finalize(d);
@@ -388,7 +391,8 @@ int df_db_prune_missing(void)
 bool df_db_clear(void)
 {
     df_db_lock();
-    bool ok = g_db && exec("DELETE FROM audio; DELETE FROM notmatch; DELETE FROM files; VACUUM;");
+    bool ok = g_db && exec("DELETE FROM audio; DELETE FROM notmatch; DELETE FROM files;"
+                         " DELETE FROM hashes; VACUUM;");
     df_db_unlock();
     return ok;
 }
@@ -623,5 +627,49 @@ bool df_db_export_json(const char *path, char *err, size_t errsz)
     bool ok = !ferror(f);
     if (fclose(f) != 0) ok = false;
     if (!ok) snprintf(err, errsz, "%s: Schreibfehler", path);
+    return ok;
+}
+
+/* ---------------------------------------------------------------------------
+ * Prüfsummen ganzer Dateien
+ * ------------------------------------------------------------------------- */
+bool df_db_hash_get(const char *path, long long size, long long mtime, uint8_t *digest)
+{
+    bool ok = false;
+    df_db_lock();
+    sqlite3_stmt *s = NULL;
+    if (g_db && sqlite3_prepare_v2(g_db, "SELECT sha FROM hashes WHERE path=? AND size=? AND mtime=?",
+                                   -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s, 1, path, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s, 2, size);
+        sqlite3_bind_int64(s, 3, mtime);
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const void *sha = sqlite3_column_blob(s, 0);
+            if (sha && sqlite3_column_bytes(s, 0) == DF_DIGEST_LEN) {
+                memcpy(digest, sha, DF_DIGEST_LEN);
+                ok = true;
+            }
+        }
+    }
+    sqlite3_finalize(s);
+    df_db_unlock();
+    return ok;
+}
+
+bool df_db_hash_put(const char *path, long long size, long long mtime, const uint8_t *digest)
+{
+    bool ok = false;
+    df_db_lock();
+    sqlite3_stmt *s = NULL;
+    if (g_db && sqlite3_prepare_v2(g_db, "INSERT OR REPLACE INTO hashes VALUES(?,?,?,?)", -1, &s,
+                                   NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s, 1, path, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(s, 2, size);
+        sqlite3_bind_int64(s, 3, mtime);
+        sqlite3_bind_blob(s, 4, digest, DF_DIGEST_LEN, SQLITE_STATIC);
+        ok = sqlite3_step(s) == SQLITE_DONE;
+    }
+    sqlite3_finalize(s);
+    df_db_unlock();
     return ok;
 }

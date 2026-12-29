@@ -131,6 +131,8 @@ Findet doppelte Videos und auf Wunsch Bilder anhand ihres Inhalts, nicht nur bei
 oder gleicher Größe. Gestartet wird `duplikat-finder` (Oberfläche) oder `duplikat-finder-cli`
 (Terminal). Das Programm ist ein Neubau nach dem Vorbild des „Video Duplicate Finder“.
 
+Läuft unter Linux Mint 22 und 27 (Ubuntu 24.04 und 26.04).
+
 **Was erkannt wird**
 
 - Kopien, die anders kodiert (H.264, HEVC, VP9, AV1), verkleinert, beschnitten oder gespiegelt

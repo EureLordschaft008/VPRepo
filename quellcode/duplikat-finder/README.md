@@ -1,4 +1,4 @@
-# Duplikat-Finder 1.0.5
+# Duplikat-Finder 1.0.7
 
 Findet doppelte Videos – und auf Wunsch Bilder – anhand ihres **Inhalts**: auch wenn sie
 anders kodiert (H.264 ↔ HEVC ↔ VP9 ↔ AV1), verkleinert, beschnitten, gespiegelt oder mit
@@ -32,11 +32,13 @@ sudo apt install duplikat-finder
 Neue Versionen erscheinen danach automatisch in der Aktualisierungsverwaltung von Linux Mint.
 
 Danach steht „Duplikat-Finder“ im Anwendungsmenü. Abhängigkeiten (GTK 3, SQLite, die
-ffmpeg-Bibliotheken von Ubuntu 24.04, Chromaprint) holt `apt` automatisch.
+ffmpeg-Bibliotheken von Ubuntu 24.04 bzw. 26.04, also Linux Mint 22 und 27, Chromaprint) holt `apt` automatisch.
 
-Selbst bauen: `make` bzw. `make deb` (benötigt `build-essential libgtk-3-dev libsqlite3-dev
-libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-libchromaprint-dev`). `make test` prüft die Link-Aktionen und den Suchlauf in einem temporären Ordner.
+Selbst bauen: `make` baut für das eigene System (benötigt `build-essential libgtk-3-dev libsqlite3-dev
+libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libchromaprint-dev`).
+Das Paket für beide Mint-Versionen entsteht unter Ubuntu 24.04 bzw. Mint 22 mit
+`tools/worker-ffmpeg8.sh && make deb` (benötigt zusätzlich Docker oder Podman).
+`make test` prüft die Link-Aktionen und den Suchlauf in einem temporären Ordner.
 
 ## Neue Version veröffentlichen
 
@@ -113,6 +115,9 @@ Eine Änderung von „Vergleichsbilder je Video“ oder „weiße Balken“ lies
 
 ## So funktioniert die Erkennung
 
+- **Byte-identische Dateien** werden vor dem Lesen erkannt: gleiche Größe, gleicher Anfang und
+  gleiches Ende, gleiche SHA-256-Prüfsumme. Von jedem Inhalt wird nur eine Datei gelesen. Kopien
+  werden auch dann gefunden, wenn sich die Datei nicht dekodieren lässt.
 - Je Video werden *k* Bilder an festen Stellen der Laufzeit gelesen (Sprung zum nächsten
   Keyframe, dann bildgenau weiterdekodiert; B-Frames auf dem Weg übersprungen, Entblocken aus –
   für ein 32×32-Bild unnötig, spart ~25 %).

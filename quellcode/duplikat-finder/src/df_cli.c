@@ -58,7 +58,8 @@ static void cli_phase(DfPhase phase, int total)
     g_phase = phase;
     if (g_quiet) return;
     static const char *const name[] = {"Ordner lesen", "Vergleichsbilder lesen",
-                                       "Ton-Fingerabdrücke", "Vergleichen", "Teilclips vergleichen"};
+                                       "Ton-Fingerabdrücke", "Vergleichen", "Teilclips vergleichen",
+                                       "Identische Dateien suchen"};
     if (total >= 0) fprintf(stderr, "\r\033[K== %s (%d)\n", name[phase], total);
     else fprintf(stderr, "\r\033[K== %s\n", name[phase]);
 }

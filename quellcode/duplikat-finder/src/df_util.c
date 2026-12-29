@@ -56,7 +56,19 @@ void df_shutdown(void)
     g_mutex_unlock(&g_log_lock);
 }
 
-/* Hilfsprozess: neben dem Programm (Entwicklung), sonst im lib-Ordner der Installation */
+/* Der Hilfsprozess für FFmpeg 8 (Ubuntu 26.04 / Mint 27) startet nur, wenn dessen Bibliotheken da sind:
+ * Probelauf ohne Eingabe, er meldet sich bereit und endet. Auf älteren Systemen scheitert schon das Laden. */
+static bool worker_runs(const char *exe)
+{
+    char *argv[] = {(char *)exe, NULL};
+    int status = -1;
+    return g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                        NULL, NULL, NULL, NULL, &status, NULL)
+           && status == 0;
+}
+
+/* Hilfsprozess: neben dem Programm (Entwicklung), sonst im lib-Ordner der Installation.
+ * Das Paket enthält zwei Fassungen; die passende zu den FFmpeg-Bibliotheken des Systems wird genommen. */
 const char *df_worker_path(void)
 {
     static char *path;
@@ -72,7 +84,11 @@ const char *df_worker_path(void)
             g_strdup("/usr/lib/duplikat-finder/duplikat-finder-worker"),
         };
         for (int i = 0; i < 3; i++) {
+            char *newer = g_strconcat(cands[i], "-ffmpeg8", NULL);
+            if (!path && g_file_test(newer, G_FILE_TEST_IS_EXECUTABLE) && worker_runs(newer))
+                path = g_strdup(newer);
             if (!path && g_file_test(cands[i], G_FILE_TEST_IS_EXECUTABLE)) path = g_strdup(cands[i]);
+            g_free(newer);
             g_free(cands[i]);
         }
         g_free(dir);

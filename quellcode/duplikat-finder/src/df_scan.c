@@ -2,7 +2,8 @@
  * Duplikat-Finder – Suchlauf: Ordner lesen, Vergleichsbilder holen, vergleichen
  * =============================================================================
  * 1. Ordner lesen (Filter: Endungen, Größe, Pfadtexte, Links, ignorierte Dateien)
- * 2. Neue oder geänderte Dateien von Hilfsprozessen lesen lassen – CPU- und
+ * 2. Byte-identische Dateien erkennen (df_identical.c): gelesen wird nur eine davon
+ * 3. Neue oder geänderte Dateien von Hilfsprozessen lesen lassen – CPU- und
  *    GPU-Prozesse gleichzeitig aus einer gemeinsamen Warteschlange. Videos, die
  *    die GPU nicht dekodieren kann, gehen an die CPU. Abstürze, Hänger und
  *    Speicherfresser treffen nur den Hilfsprozess: er wird neu gestartet, die
@@ -10,11 +11,11 @@
  *    lesbar gemerkt. Ergebnisse landen sofort (paketweise) in der Datenbank.
  *    "Rücksicht": braucht ein anderes Programm die CPU oder wird der Speicher
  *    knapp, pausieren einzelne CPU-Prozesse, bis wieder Luft ist.
- * 3. Teilclips (optional): Ton-Fingerabdrücke holen (Chromaprint)
- * 4. Vergleich: jedes Video mit jedem (innerhalb der erlaubten
+ * 4. Teilclips (optional): Ton-Fingerabdrücke holen (Chromaprint)
+ * 5. Vergleich: jedes Video mit jedem (innerhalb der erlaubten
  *    Laufzeitabweichung), mehrere Threads, 64-Bit-pHash je Vergleichsbild ->
  *    Paare -> Gruppen. 100 000 Videos ~ 5·10⁹ Paare: wenige Sekunden.
- * 5. Teilclips: Ton-Index (Stichprobe der Fingerabdruck-Werte), Versatz-
+ * 6. Teilclips: Ton-Index (Stichprobe der Fingerabdruck-Werte), Versatz-
  *    Abstimmung, Prüfung Bit für Bit, auf Wunsch Bildprüfung am Versatz.
  */
 #define _GNU_SOURCE
@@ -353,7 +354,7 @@ static void items_free(GArray *a)
 }
 
 /* ---------------------------------------------------------------------------
- * 2. Vergleichsbilder lesen (Hilfsprozesse)
+ * 3. Vergleichsbilder lesen (Hilfsprozesse)
  * ------------------------------------------------------------------------- */
 typedef enum { JOB_SCAN, JOB_AUDIO } JobKind;
 
@@ -760,7 +761,7 @@ static void on_audio_result(Result *r, void *ud)
 }
 
 /* ---------------------------------------------------------------------------
- * 4. Vergleich
+ * 5. Vergleich
  * ------------------------------------------------------------------------- */
 typedef struct {
     int n, k;
@@ -1028,7 +1029,7 @@ static void compare_set(const DfOptions *o, DfFile *files, const int *idx, int n
 }
 
 /* ---------------------------------------------------------------------------
- * 5. Teilclips über den Ton
+ * 6. Teilclips über den Ton
  * ------------------------------------------------------------------------- */
 typedef struct {
     uint32_t v, file, pos;
@@ -1334,8 +1335,50 @@ static void build_groups(DfFile *files, int nfiles, GArray *pairs, DfResult *res
     g_free(poff);
 }
 
-int df_compare(const DfOptions *o, DfFile *files, int n, const bool *is_new, DfResult *res,
-               DfStats *st)
+typedef struct {
+    int cls, file;
+} Same;
+
+static int cmp_same(const void *x, const void *y)
+{
+    const Same *a = x, *b = y;
+    return a->cls != b->cls ? a->cls - b->cls : a->file - b->file;
+}
+
+/* byte-identische Dateien als 100-%-Paare, unabhängig von den Vergleichsbildern */
+static void add_identical_pairs(const DfOptions *o, const DfFile *files, int n, const int *same,
+                                GHashTable *notmatch, GArray *pairs)
+{
+    Same *s = g_new(Same, MAX(n, 1));
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (same[i] >= 0) s[m++] = (Same){same[i], i};
+    qsort(s, m, sizeof *s, cmp_same);
+    /* ohne Einschränkungen genügt die Verbindung aller Kopien mit der ersten */
+    bool all = o->folder_mode != DF_FOLDERS_ALL || g_hash_table_size(notmatch) > 0;
+    for (int i = 0, j; i < m && !df_cancel; i = j) {
+        for (j = i + 1; j < m && s[j].cls == s[i].cls; j++) {}
+        for (int a = i; a < (all ? j - 1 : i + 1); a++)
+            for (int b = a + 1; b < j; b++) {
+                const DfFile *fa = &files[s[a].file], *fb = &files[s[b].file];
+                if (o->folder_mode != DF_FOLDERS_ALL) {
+                    char *da = g_path_get_dirname(fa->path), *db = g_path_get_dirname(fb->path);
+                    bool equal = !strcmp(da, db);
+                    g_free(da);
+                    g_free(db);
+                    if (equal != (o->folder_mode == DF_FOLDERS_SAME)) continue;
+                }
+                gint64 key = df_pair_key(fa->id, fb->id);
+                if (g_hash_table_contains(notmatch, &key)) continue;
+                Pair pr = {s[a].file, s[b].file, 100, false, false, 0};
+                g_array_append_val(pairs, pr);
+            }
+    }
+    g_free(s);
+}
+
+int df_compare(const DfOptions *o, DfFile *files, int n, const bool *is_new, const int *same,
+               DfResult *res, DfStats *st)
 {
     double t0 = df_now();
     if (df_fe.phase) df_fe.phase(DF_PHASE_COMPARE, n);
@@ -1350,6 +1393,7 @@ int df_compare(const DfOptions *o, DfFile *files, int n, const bool *is_new, DfR
             vid[nv++] = i;
         }
     }
+    add_identical_pairs(o, files, n, same, notmatch, pairs);
     compare_set(o, files, vid, nv, o->frames, is_new, dirs, notmatch, pairs, st);
     if (ni > 1 && !df_cancel) {
         /* Bilder: je 1 Vergleichsbild, Laufzeit egal */
@@ -1465,6 +1509,25 @@ static bool entry_valid(const DfDbEntry *e, const Item *it, const DfOptions *o)
     return e->k == o->frames && e->f.nframes >= 1;
 }
 
+/* Ergebnis der ersten Datei für eine byte-identische Kopie übernehmen */
+static void copy_entry(const DfDbEntry *from, const Item *to, ScanCtx *c)
+{
+    Result *r = g_new0(Result, 1);
+    DfDbEntry *e = g_new0(DfDbEntry, 1);
+    df_file_copy(&e->f, &from->f);
+    g_free(e->f.path);
+    e->f.path = g_strdup(to->path);
+    e->f.mtime = to->mtime;
+    e->inode = to->inode;
+    e->k = from->k;
+    e->white_borders = from->white_borders;
+    e->status = from->status;
+    e->error = g_strdup(from->error);
+    r->e = e;
+    r->ok = e->status == 0;
+    on_scan_result(r, c);
+}
+
 static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStats *st, const char **err)
 {
     memset(res, 0, sizeof *res);
@@ -1500,26 +1563,65 @@ static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStat
         return 1;
     }
 
-    /* 2. Vergleichsbilder */
+    /* 2. byte-identische Dateien */
+    t0 = df_now();
+    int *first = g_new(int, MAX(items->len, 1));
+    DfHashInput *in = g_new(DfHashInput, MAX(items->len, 1));
+    for (guint i = 0; i < items->len; i++) {
+        Item *it = &g_array_index(items, Item, i);
+        in[i] = (DfHashInput){it->path, it->size, it->mtime};
+    }
+    int copies = df_find_identical(in, (int)items->len, first);
+    g_free(in);
+    if (copies) df_log(true, "%d byte-identische Kopien (%.1f s)", copies, df_now() - t0);
+    if (df_cancel) {
+        g_free(first);
+        items_free(items);
+        st->aborted = true;
+        return 1;
+    }
+
+    /* 3. Vergleichsbilder */
     t0 = df_now();
     GHashTable *db = df_db_load_all();
     df_log(false, "Datenbank: %u Einträge (%.1f s)", g_hash_table_size(db), df_now() - t0);
     Pool pool = {.kind = JOB_SCAN, .o = o, .gpu = gpu};
     g_mutex_init(&pool.lock);
     pool.todo = g_new(Item *, MAX(items->len, 1));
+    /* je Inhalt eine Quelle: eine schon gelesene Datei, sonst die erste (wird gelesen) */
+    int *source = g_new(int, MAX(items->len, 1));
+    bool *valid = g_new(bool, MAX(items->len, 1));
+    GArray *clones = g_array_new(FALSE, FALSE, sizeof(int));
     for (guint i = 0; i < items->len; i++) {
         Item *it = &g_array_index(items, Item, i);
-        DfDbEntry *e = g_hash_table_lookup(db, it->path);
-        if (entry_valid(e, it, o)) st->cached++;
-        else pool.todo[pool.ntodo++] = it;
+        valid[i] = entry_valid(g_hash_table_lookup(db, it->path), it, o);
+        source[i] = -1;
+        if (valid[i] && source[first[i]] < 0) source[first[i]] = (int)i;
+    }
+    for (guint i = 0; i < items->len; i++) {
+        int idx = (int)i;
+        if (valid[i]) st->cached++;
+        else if (source[first[i]] < 0) {
+            source[first[i]] = idx;
+            pool.todo[pool.ntodo++] = &g_array_index(items, Item, i);
+        } else g_array_append_val(clones, idx);
     }
     df_log(true, "%d aus der Datenbank, %d neu zu lesen", st->cached, pool.ntodo);
     if (df_fe.phase) df_fe.phase(DF_PHASE_SCAN, pool.ntodo);
-    if (pool.ntodo) {
-        ScanCtx sc = {.db = db, .last_commit = df_now(), .st = st};
-        run_pool(&pool, o, gpu, on_scan_result, &sc);
-        if (sc.in_tx) df_db_commit();
+    ScanCtx sc = {.db = db, .last_commit = df_now(), .st = st};
+    if (pool.ntodo) run_pool(&pool, o, gpu, on_scan_result, &sc);
+    for (guint i = 0; i < clones->len && !df_cancel; i++) {
+        int c = g_array_index(clones, int, i);
+        Item *it = &g_array_index(items, Item, c);
+        Item *src = &g_array_index(items, Item, source[first[c]]);
+        DfDbEntry *e = g_hash_table_lookup(db, src->path);
+        if (entry_valid(e, src, o) || (e && e->status != 0 && e->f.mtime == src->mtime))
+            copy_entry(e, it, &sc);
     }
+    if (sc.in_tx) df_db_commit();
+    g_array_free(clones, TRUE);
+    g_free(source);
+    g_free(valid);
     g_free(pool.todo);
     g_mutex_clear(&pool.lock);
     st->secs_scan = df_now() - t0;
@@ -1527,6 +1629,7 @@ static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStat
         df_log(true, "Gelesen: %d (GPU %d, CPU %d), nicht lesbar: %d – %.0f s", st->scanned,
                st->gpu_files, st->cpu_files, st->failed, st->secs_scan);
     if (df_cancel) {
+        g_free(first);
         items_free(items);
         g_hash_table_destroy(db);
         st->aborted = true;
@@ -1537,13 +1640,21 @@ static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStat
     GHashTable *in_scan = g_hash_table_new(g_str_hash, g_str_equal);
     GArray *list = g_array_new(FALSE, TRUE, sizeof(DfFile));
     GArray *isnew = g_array_new(FALSE, TRUE, sizeof(bool));
+    GArray *same = g_array_new(FALSE, FALSE, sizeof(int));
+    bool *has_copy = g_new0(bool, MAX(items->len, 1));
+    for (guint i = 0; i < items->len; i++)
+        if (first[i] != (int)i) has_copy[first[i]] = true;
     for (guint i = 0; i < items->len; i++) {
         Item *it = &g_array_index(items, Item, i);
         DfDbEntry *e = g_hash_table_lookup(db, it->path);
-        if (!e || e->status != 0 || !e->f.nframes) continue;
+        int cls = has_copy[first[i]] ? first[i] : -1;
+        /* nicht lesbare Dateien nehmen nur als byte-identische Kopien teil */
+        if (!e || (cls < 0 && (e->status != 0 || !e->f.nframes))) continue;
         DfFile f;
         df_file_copy(&f, &e->f);
+        if (e->status != 0) f.image = it->image;
         g_array_append_val(list, f);
+        g_array_append_val(same, cls);
         bool t = true;
         g_array_append_val(isnew, t);
         g_hash_table_add(in_scan, e->f.path);
@@ -1565,12 +1676,16 @@ static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStat
             g_array_append_val(list, f);
             bool fa = false;
             g_array_append_val(isnew, fa);
+            int none = -1;
+            g_array_append_val(same, none);
         }
         g_hash_table_destroy(ignored);
     }
     g_hash_table_destroy(in_scan);
+    g_free(has_copy);
+    g_free(first);
 
-    /* 3. Ton-Fingerabdrücke für Teilclips */
+    /* 4. Ton-Fingerabdrücke für Teilclips */
     if (o->partial && !df_cancel) {
         t0 = df_now();
         Pool ap = {.kind = JOB_AUDIO, .o = o, .gpu = gpu};
@@ -1599,10 +1714,11 @@ static int scan_impl(const DfOptions *o, const DfGpu *gpu, DfResult *res, DfStat
         st->secs_audio = df_now() - t0;
     }
 
-    /* 4./5. Vergleich */
+    /* 5./6. Vergleich */
     int rc = 1;
     if (!df_cancel) rc = df_compare(o, (DfFile *)list->data, (int)list->len, (bool *)isnew->data,
-                                    res, st);
+                                    (int *)same->data, res, st);
+    g_array_free(same, TRUE);
     for (guint i = 0; i < list->len; i++) df_file_clear(&g_array_index(list, DfFile, i));
     g_array_free(list, TRUE);
     g_array_free(isnew, TRUE);

@@ -50,6 +50,15 @@ ist die letzte Zahl die Paketversion: Das Programm bleibt gleich, nur das Paket 
 
 ## Duplikat-Finder
 
+### 1.0.7 (29.12.2026)
+- Ein Paket für Linux Mint 22 und 27 (Ubuntu 24.04 und 26.04): Ein zweiter Hilfsprozess für FFmpeg 8
+  liegt bei, das Programm nimmt von selbst den passenden.
+
+### 1.0.6 (29.12.2026)
+- JPEG-Bilder sind wieder lesbar. Vorher galt jedes als nicht dekodierbar und tauchte in keiner Gruppe auf.
+- Byte-identische Dateien werden vor dem Lesen erkannt. Von jedem Inhalt wird nur eine Datei gelesen,
+  Kopien bilden auch dann eine Gruppe, wenn sie sich nicht dekodieren lassen.
+
 ### 1.0.5 (06.12.2026)
 - Die Fenstergröße lässt sich wieder frei ziehen. Nach dem Maximieren auf einem breiten Bildschirm
   war das Fenster vorher nicht mehr kleiner zu bekommen.

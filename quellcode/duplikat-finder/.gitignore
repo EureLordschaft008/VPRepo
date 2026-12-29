@@ -5,3 +5,6 @@
 /build/
 *.deb
 *.o
+
+# Temporäre Dateien und Testausgaben (Projektordner-Regel)
+.tmp/

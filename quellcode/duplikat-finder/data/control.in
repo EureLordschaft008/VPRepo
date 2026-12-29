@@ -4,7 +4,7 @@ Section: video
 Priority: optional
 Architecture: @ARCH@
 Installed-Size: @SIZE@
-Depends: libgtk-3-0t64 | libgtk-3-0, libsqlite3-0, libavcodec60, libavformat60, libavutil58, libswscale7, libswresample4, libchromaprint1
+Depends: libgtk-3-0t64 | libgtk-3-0, libsqlite3-0, libavcodec60 | libavcodec62, libavformat60 | libavformat62, libavutil58 | libavutil60, libswscale7 | libswscale9, libswresample4 | libswresample6, libchromaprint1
 Recommends: mesa-va-drivers, gvfs
 Maintainer: EureLordschaft008 <49617891+EureLordschaft008@users.noreply.github.com>
 Description: Doppelte Videos und Bilder anhand des Inhalts finden

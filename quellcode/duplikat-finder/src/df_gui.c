@@ -461,6 +461,7 @@ static const char *phase_title(DfPhase p)
     case DF_PHASE_AUDIO: return "Ton-Fingerabdrücke für Teilclips";
     case DF_PHASE_COMPARE: return "Videos werden verglichen";
     case DF_PHASE_PARTIAL: return "Teilclips werden gesucht";
+    case DF_PHASE_IDENTICAL: return "Identische Dateien werden gesucht";
     }
     return "";
 }
@@ -480,6 +481,8 @@ static gboolean on_idle_phase(gpointer p)
             "bleibt aber in der Datenbank).",
             "Jedes Video wird mit jedem verglichen.",
             "Gekürzte Fassungen werden über den Ton gesucht und an den Bildern geprüft.",
+            "Dateien gleicher Größe werden Byte für Byte geprüft. Von Kopien wird nur eine "
+            "gelesen.",
         };
         set_label_text(ui.scan_sub, sub[m->phase]);
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(ui.scan_progress), 0);
